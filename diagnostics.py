@@ -15,7 +15,7 @@ from . import errlog, ops
 from .openbillow import __version__
 from .props import prefs
 
-ISSUES = "https://github.com/LittleRags/openbillow-public/issues"
+ISSUES = "https://github.com/openbillow/openbillow-public/issues"
 MAX_DIAG = 32_000  # the support server refuses anything longer
 MAX_LOG = 64 * 1024
 

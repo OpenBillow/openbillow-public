@@ -15,6 +15,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import sys
@@ -29,6 +30,8 @@ from .bakefiles import FRAME_FILES, LOCK_NAME, LOCK_STALE_S, lock_age, read_lock
 from .bakefiles import frames_in as _frames_in, pid_alive as _pid_alive
 
 EXIT_DONE, EXIT_ERROR, EXIT_CANCELLED, EXIT_VRAM, EXIT_SETTINGS = 0, 1, 2, 3, 4
+DISK_RESERVE = 1 << 30  # keep this much free on the cache drive; the bake pauses before it would go below
+DISK_CHECK_AFTER = 3    # frames written in this run before the projection is trusted
 BACKEND = "warp"  # the one place a second backend changes
 
 
@@ -172,6 +175,7 @@ class Bake:
         self.status = {"state": "running", "frame": None, "frame_start": None,
                        "frame_end": None, "last_vdb": None, "sec_per_frame": None,
                        "eta_s": None, "vram_peak_mb": 0, "settings_hash": None,
+                       "disk_mb": None, "disk_total_mb": None, "disk_free_mb": None,
                        "pid": os.getpid(), "message": ""}
 
     def set_status(self, **kw):
@@ -343,6 +347,7 @@ class Bake:
         times = []
         visc_warned = False
         first_frame = sol.frame
+        disk = _DiskWatch(self.folder, (self.vdb_dir, self.guide_dir))
         while sol.frame < f1:
             if os.path.exists(self.cancel_path):
                 return self.cancel(sol, hasher, log)
@@ -397,9 +402,13 @@ class Bake:
                 _remove(tmp)
                 _remove(tmp_usd)
                 raise
+            disk.frame([path, os.path.join(self.vdb_dir, f"particles_{st.frame:04d}.ply"),
+                        guide_frame_path(self.folder, st.frame)],
+                       os.path.join(self.vdb_dir, f"particles_snd_{st.frame:04d}.usdc") if snd else None)
             if (st.frame - f0 + 1) % max(1, args.checkpoint_every) == 0 and st.frame < f1:
                 t = time.perf_counter()
                 self.checkpoint(sol, hasher)
+                disk.checkpoint(os.path.join(self.state_dir, f"state_{st.frame:04d}.npz"))
                 stage["checkpoint"] = time.perf_counter() - t
             t_out = time.perf_counter() - t_out
             if oom_at and st.frame >= oom_at:
@@ -411,9 +420,21 @@ class Bake:
             # only what this bake added, plus the CUDA context the estimate counts as FIXED_MB
             used = (mem.total - mem.free - base_used) // 2**20 + estimate.FIXED_MB
             peak = max(self.status["vram_peak_mb"], used)
+            more, total, free = disk.projection(f1 - st.frame)
             self.set_status(frame=st.frame, last_vdb=os.path.relpath(path, self.folder),
                             sec_per_frame=round(spf, 3), eta_s=round(spf * (f1 - st.frame), 1),
-                            vram_peak_mb=peak)
+                            vram_peak_mb=peak, disk_mb=disk.used >> 20, disk_total_mb=total >> 20,
+                            disk_free_mb=free >> 20)
+            if (not args.no_disk_check and st.frame - first_frame >= DISK_CHECK_AFTER and st.frame < f1
+                    and more > free - DISK_RESERVE):
+                msg = (f"Paused after frame {st.frame}: the rest of the bake needs about "
+                       f"{more / 2**30:.1f} GB but only {free / 2**30:.1f} GB is free on the cache drive. "
+                       "Free some space (or lower the resolution or Max Particles), then Resume.")
+                if (st.frame - f0 + 1) % max(1, args.checkpoint_every) != 0:
+                    self.checkpoint(sol, hasher)
+                self.set_status(state="cancelled", eta_s=None, message=msg)
+                log(msg)
+                return EXIT_CANCELLED
             log(f"frame {st.frame}: {st.substeps} substeps, pressure iters "
                 f"{st.pressure_iters}, " + (f"guiding PD iters {st.guide_iters}, " if st.guide_iters else "")
                 + (f"{st.particles} particles, " if liquid else "")
@@ -446,17 +467,26 @@ class Bake:
         """Merge the per-frame secondary particle files into particles_snd.usdc. `baked`: this
         run wrote new frames. Returns a message for status.json ("" when all is well)."""
         frames = _frames_in(self.vdb_dir, "particles_snd_*.usdc")
-        if not frames:
-            log("warning: no per-frame secondary particle files found, skipping the merge")
-            return ""
         out = os.path.join(self.vdb_dir, "particles_snd.usdc")
-        if not baked and os.path.exists(out) and os.path.getmtime(out) > max(map(os.path.getmtime, frames.values())):
+        have = os.path.exists(out)
+        if not frames:
+            if not have:
+                log("warning: no per-frame secondary particle files found, skipping the merge")
+            else:
+                log("secondary particles: particles_snd.usdc is up to date")
+            return ""
+        if not baked and have and os.path.getmtime(out) > max(map(os.path.getmtime, frames.values())):
             log("secondary particles: particles_snd.usdc is up to date")
             return ""
+        per_frame_files = list(frames.values())
         missing = [f for f in range(f0, f1 + 1) if f not in frames]
+        if missing and have:  # per-frame files dropped after an earlier merge: take those frames from it
+            old = usd_io.frames_in(out)
+            frames.update({f: out for f in missing if f in old})
+            missing = [f for f in missing if f not in old]
         if missing:  # merging what is left would replace the full file with a part of it
-            message = (f"Particles not merged: {len(missing)} per-frame files are missing "
-                       f"(--snd-drop-frames?). Bake again from the start.")
+            message = (f"Particles not merged: {len(missing)} frames are in neither the per-frame "
+                       f"files nor particles_snd.usdc. Bake again from the start.")
             log(f"warning: {message}")
             return message
         types = [t for t in usd_io.TYPES if getattr(settings, f"use_{t}_particles")]
@@ -464,11 +494,12 @@ class Bake:
         _remove(tmp_usd)
         size = usd_io.merge_frames(tmp_usd, frames, types, settings.sndparticle_width, settings.fps)
         _replace(tmp_usd, out)
-        per_frame = sum(map(os.path.getsize, frames.values()))
-        if self.args.snd_drop_frames:
-            for p in frames.values():
+        per_frame = 0
+        if self.args.snd_keep_frames:
+            per_frame = sum(map(os.path.getsize, per_frame_files))
+        else:  # the merged file has every frame now; a resume reads the old ones back from it
+            for p in per_frame_files:
                 _remove(p)
-            per_frame = 0
         log(f"secondary particles: {len(frames)} frames, {size / 2**20:.0f} MB in particles_snd.usdc, "
             f"{per_frame / 2**20:.0f} MB in per-frame files, {(size + per_frame) / 2**20:.0f} MB on disk")
         return ""
@@ -483,6 +514,42 @@ class Bake:
         self.set_status(state="cancelled", eta_s=None, message=f"cancelled after frame {sol.frame}")
         log(f"cancelled after frame {sol.frame}")
         return EXIT_CANCELLED
+
+
+class _DiskWatch:
+    """Bytes this run writes per frame, and the projection to the last frame. Frame sizes change
+    smoothly, so the newest frame stands for the rest; growth (more particles) is caught as it
+    happens. The secondary particle merge briefly needs a second copy of all per-frame files."""
+
+    def __init__(self, folder, dirs=()):
+        self.folder, self.last, self.snd_last, self.ckpt = folder, 0, 0, 0
+        files = [os.path.join(d, n) for d in dirs if os.path.isdir(d) for n in os.listdir(d)]
+        self.used = sum(map(self._size, files))  # frames kept from an earlier run (resume)
+        self.snd = sum(self._size(p) for p in files if os.path.basename(p).startswith("particles_snd"))
+
+    @staticmethod
+    def _size(p):
+        try:
+            return os.path.getsize(p)
+        except OSError:
+            return 0
+
+    def frame(self, paths, snd_path=None):
+        snd = self._size(snd_path) if snd_path else 0
+        self.last = sum(map(self._size, paths)) + snd
+        self.used += self.last
+        self.snd += snd
+        self.snd_last = snd
+
+    def checkpoint(self, path):
+        self.ckpt = self._size(path)  # a new one is written before the old one goes
+
+    def projection(self, remaining):
+        """-> (bytes still needed at the peak, projected total on disk at the end, free bytes)."""
+        more = remaining * self.last
+        merge = self.snd + remaining * self.snd_last  # the merged file, while the per-frame files still exist
+        free = shutil.disk_usage(self.folder).free
+        return more + merge + self.ckpt, self.used + more, free
 
 
 def _pick_backend(device, need, log, managed=False, host=0):
@@ -677,9 +744,12 @@ def main(argv=None):
     b.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)  # force managed memory (tests)
     b.add_argument("--checkpoint-every", type=int, default=10, metavar="N")
     b.add_argument("--keep-checkpoints", type=int, default=1, metavar="N")
-    b.add_argument("--snd-drop-frames", action="store_true",
-                   help="delete the per-frame secondary particle files after a successful merge "
-                        "(saves half the disk space; extending the bake then needs a full re-bake)")
+    b.add_argument("--no-disk-check", action="store_true",
+                   help="do not pause when the projected output would not fit on the cache drive")
+    b.add_argument("--snd-keep-frames", action="store_true",
+                   help="keep the per-frame secondary particle files after a successful merge "
+                        "(by default they are deleted: the merged file holds every frame)")
+    b.add_argument("--snd-drop-frames", action="store_true", help=argparse.SUPPRESS)  # the default now
     b.add_argument("--break-lock", action="store_true",
                    help="take over a bake.lock left by another machine; only if no bake is running there")
     e = sub.add_parser("estimate", help="print the VRAM estimate for a bake folder (JSON)")

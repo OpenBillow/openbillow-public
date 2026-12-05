@@ -162,7 +162,7 @@ def liquid_domain_kw(scene, ds) -> dict:
             **{k: getattr(ds, k) for k in ("use_spray_particles", "use_foam_particles",
                                            "use_bubble_particles", "particle_scale",
                                            "sndparticle_boundary", "sndparticle_potential_radius",
-                                           "sndparticle_width")},
+                                           "sndparticle_width", "sndparticle_max")},
             "sndparticle_antitunneling": ("OFF" if ds.quality == "CLASSIC"
                                           else ds.sndparticle_antitunneling),
             "sndparticle_antitunnel_steps": ds.sndparticle_antitunnel_steps,
@@ -171,7 +171,9 @@ def liquid_domain_kw(scene, ds) -> dict:
             **_multiple_rates(ds),
             **{k: getattr(ds, k) for k in ("mesh_generator", "mesh_scale", "mesh_particle_radius",
                                            "mesh_smoothen_pos", "mesh_smoothen_neg", "mesh_smoothen_final",
-                                           "mesh_concave_upper", "mesh_concave_lower", "mesh_wall_contact")}}
+                                           "mesh_concave_upper", "mesh_concave_lower", "mesh_wall_contact")},
+            # ST-FLIP (plan/solver.md): our narrow band, and its own CFL in place of the domain's
+            **({"st_flip": True, "st_narrow_band": True, "cfl": ds.st_cfl} if ds.use_st_flip else {})}
 
 def liquid_flow_kw(fs) -> dict:
     return dict(behavior=fs.behavior, surface_distance=fs.liquid_surface_distance,

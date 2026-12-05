@@ -69,7 +69,7 @@
   "noise_strength": 1.0,
   "noise_time_anim": 0.1,
   "noise_upres": 2,
-  "output_particles": true,
+  "output_particles": false,
   "particle_band_width": 3.0,
   "particle_maximum": 16,
   "particle_minimum": 8,

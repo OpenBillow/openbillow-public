@@ -28,7 +28,8 @@ from .forcefields import EffectorWeights, ForceField
 from .meshes import cube, uv_sphere
 from .guiding import make_guiding
 from .solver import (FrameStats, Units, _FrameStepper, GuideSettings, MeshGuide, MeshObstacle,
-                     force_scale, rasterize_moving_obstacles, keyed, MeshObject, update_forces)
+                     force_scale, rasterize_moving_obstacles, keyed, MeshObject, SimulationDiverged,
+                     update_forces)
 
 PHI_MAX = 9999.0
 
@@ -95,6 +96,15 @@ class LiquidSettings(GuideSettings):
     quality: str = "CLASSIC"
     use_apic: bool = False            # Blender simulation method FLIP / APIC
     flip_ratio: float = 0.97
+    # ST-FLIP prototype (Braun et al. 2026, plan/solver.md): particles jittered in time for
+    # large steps (cfl 8-16). Off = Classic, unchanged. Not in the add-on yet.
+    st_flip: bool = False
+    st_jitter: float = 1.0            # gamma, jitter strength
+    st_seed: int = 0
+    st_narrow_band: bool = False      # False: particles fill the liquid (paper); True: our band
+    st_cfl_local: float = 1.0         # cells per advection sub-step
+    st_gravity_cfl: float = 1.0       # dt <= sqrt(this * dx / g): the ghost-fluid surface goes unstable past ~1
+    st_birth_jitter: bool = True      # inflow particles born at a random time in the step (no slugs)
     particle_number: int = 2          # per axis and cell when sampling
     particle_min: int = 8
     particle_max: int = 16
@@ -141,7 +151,7 @@ class LiquidSettings(GuideSettings):
     # pressure jump at the ghost-fluid surface. Not Blender's slider, which does nothing
     # (its pressure solve gets no phi). Caps the substep at the capillary time step.
     surface_tension: float = 0.0
-    output_particles: bool = True     # also write particles_####.ply per frame
+    output_particles: bool = False    # also write particles_####.ply per frame (2.7-6x the VDB; nothing loads them)
     # Surface written as the VDB `phi` (Blender's liquid mesh step, DNA defaults): "IMPROVED"
     # (Final: averaged particle level set, concavity fix, smoothing) or "UNION" (Fast), on a
     # grid `mesh_scale` times finer than the simulation. "ANISOTROPIC" (not in Blender):
@@ -181,6 +191,7 @@ class LiquidSettings(GuideSettings):
     sndparticle_k_ta: int = 40
     sndparticle_k_b: float = 0.5
     sndparticle_k_d: float = 0.6
+    sndparticle_max: int = 10_000_000  # alive spray+foam+bubble cap (24 B each per frame on disk); 0 = none
     sndparticle_l_min: float = 10.0
     sndparticle_l_max: float = 25.0
     sndparticle_potential_radius: int = 2
@@ -286,7 +297,8 @@ class LiquidSolver(_FrameStepper):
         self.phi_obs = b.scalar_grid(sh, PHI_MAX)
         self.vel_parts = b.mac_grid(sh)     # particle velocities, combined into the narrow band
         self.map_weights = b.vector_grid(sh)
-        self.parts = b.particles(1 << 16, apic=s.use_apic)
+        self.parts = b.particles(1 << 16, apic=s.use_apic, toff=s.st_flip)
+        self._st_step = 0
         self.mesh_scale = max(1, int(s.mesh_scale))
         self.phi_mesh = self.phi_mesh_parts = None   # allocated by surface()
 
@@ -369,6 +381,42 @@ class LiquidSolver(_FrameStepper):
         if s.sndparticle_boundary == "PUSHOUT":
             b.push_out_of_obstacles(self.snd, self.phi_obs_sp, shift=1.0)
         b.delete_particles_in_obstacle(self.snd, flags)
+        if s.sndparticle_max > 0:  # disk budget: drop those nearest the end of their life
+            b.cap_particles(self.snd, s.sndparticle_max)
+
+    @property
+    def _st_full(self) -> bool:
+        """ST-FLIP with particles through the whole liquid (no narrow band)."""
+        return self.s.st_flip and not self.s.st_narrow_band
+
+    @property
+    def _vel_extrap(self) -> int:
+        """Layers of velocity outside the liquid. Mantaflow's 4 covers its CFL <= 4; an
+        ST-FLIP particle moves up to 2 * cfl cells per step (dt_act <= 2 dt)."""
+        return max(4, math.ceil(2.0 * self.s.cfl) + 2) if self.s.st_flip else 4
+
+    @property
+    def _combine_band(self) -> float:
+        return 1e9 if self._st_full else float(self.COMBINE_BAND)
+
+    @property
+    def _particle_band(self) -> float:
+        return -1.0 if self._st_full else self.s.particle_band_width
+
+    def _adapt_timestep(self, max_vel: float) -> None:
+        """ST-FLIP: the rest of the frame in equal steps at the target CFL (paper Algorithm 1,
+        lines 6-7), so dt changes gradually. Classic: Mantaflow's rule."""
+        if not self.s.st_flip:
+            return super()._adapt_timestep(max_vel)
+        if not math.isfinite(max_vel):
+            raise SimulationDiverged(self.frame + 1)
+        rest = self.frame_length - self.time_per_frame
+        dt = self.s.cfl / (max_vel + 1e-05)
+        g = math.sqrt(sum(c * c for c in self.gravity))
+        if g > 0.0 and self.s.st_gravity_cfl > 0.0:  # a surface error kicks back ~ g dt^2 / dx
+            dt = min(dt, math.sqrt(self.s.st_gravity_cfl / g))
+        dt = max(min(dt, self.dt_max), self.dt_min)
+        self.dt = rest / max(1, math.ceil(rest / dt - 1e-6))
 
     def _mesh(self, o: MeshObject):
         m = self.b.create_mesh(o.verts, o.tris)
@@ -480,7 +528,10 @@ class LiquidSolver(_FrameStepper):
 
     def particles_world(self) -> tuple[np.ndarray, np.ndarray]:
         """Live particles as (pos in world metres, vel in m/s), float32 (n, 3)."""
-        pos, vel, flag = self.b.get_particles(self.parts)
+        parts = self.parts
+        if self.s.st_flip:
+            parts = self.b.unjitter_particles(parts, self.flags, self.vel)
+        pos, vel, flag = self.b.get_particles(parts)
         live = (flag & ParticleFlags.DELETE) == 0
         p = pos[live] * np.float32(self.dx) + np.asarray(self.s.min_corner, np.float32)
         return p.astype(np.float32), (vel[live] / np.float32(self.vel_scale)).astype(np.float32)
@@ -519,6 +570,8 @@ class LiquidSolver(_FrameStepper):
             b.interpolate_grid(phi, self.phi)
         wall = s.mesh_wall_contact and s.mesh_generator in WALL_CONTACT_GENERATORS
         parts = self.parts
+        if s.st_flip:  # output only: every particle moved to the frame time
+            parts = b.unjitter_particles(parts, self.flags, self.vel)
         if wall:  # kernel reach in simulation cells, as the level-set radius
             reach = 0.5 * math.sqrt(3.0) * (s.mesh_particle_radius + 0.01) / sc
             parts = b.mirror_particles(self.parts, self.phi_obs, self.WALL_GHOST_CELLS, reach)
@@ -534,8 +587,9 @@ class LiquidSolver(_FrameStepper):
                                          s.mesh_concave_lower, s.mesh_concave_upper,
                                          scale=float(sc))
         else:
-            index = b.grid_particle_index(self.parts, phi.shape, scale=float(sc))
-            b.union_particle_levelset(self.parts, index, pp, s.mesh_particle_radius,
+            parts = parts if s.st_flip else self.parts
+            index = b.grid_particle_index(parts, phi.shape, scale=float(sc))
+            b.union_particle_levelset(parts, index, pp, s.mesh_particle_radius,
                                       scale=float(sc))
         b.add_const(phi, 1.0)
         b.join(phi, pp)
@@ -582,6 +636,8 @@ class LiquidSolver(_FrameStepper):
         aff = b.get_particle_affine(self.parts)
         if aff is not None:
             st["paffine"] = aff
+        if self.s.st_flip:
+            st["ptoff"], st["st_step"] = b.get_particle_toff(self.parts), self._st_step
         if self.snd is not None:
             st["snd_pos"], st["snd_vel"], st["snd_flag"] = b.get_particles(self.snd)
             st["snd_life"] = b.get_particle_life(self.snd)
@@ -595,8 +651,10 @@ class LiquidSolver(_FrameStepper):
             b.from_numpy(getattr(self, k), np.asarray(st[k], np.float32))
         n = len(st["ppos"])
         if n > b.particle_capacity(self.parts):
-            self.parts = b.particles(int(n * 1.5), apic=self.s.use_apic)
-        b.set_particles(self.parts, st["ppos"], st["pvel"], st["pflag"], st.get("paffine"))
+            self.parts = b.particles(int(n * 1.5), apic=self.s.use_apic, toff=self.s.st_flip)
+        b.set_particles(self.parts, st["ppos"], st["pvel"], st["pflag"], st.get("paffine"),
+                        toff=st.get("ptoff"))
+        self._st_step = int(st.get("st_step", 0))
         if self.snd is not None and "snd_pos" in st:
             n = len(st["snd_pos"])
             if n > b.particle_capacity(self.snd):
@@ -712,7 +770,14 @@ class LiquidSolver(_FrameStepper):
         # liquid_step
         if s.robust_collisions:
             old = b.copy_particle_positions(parts)
-        b.advect_particles(parts, flags, vel, dt, delete_in_obstacle=s.delete_in_obstacle)
+        if s.st_flip:
+            self._st_step += 1
+            b.advect_particles_st(parts, flags, vel, dt, seed=s.st_seed * 1000003 + self._st_step,
+                                  jitter=s.st_jitter, cfl_local=s.st_cfl_local,
+                                  delete_in_obstacle=s.delete_in_obstacle,
+                                  skip_new=2 if s.st_birth_jitter else 1)
+        else:
+            b.advect_particles(parts, flags, vel, dt, delete_in_obstacle=s.delete_in_obstacle)
         if fr is not None and self.phi_obs_in is not None and s.fractions_distance > 0:
             b.push_out_of_obstacles(parts, self.phi_obs_in, thresh=s.fractions_distance)
         if s.robust_collisions:
@@ -755,13 +820,14 @@ class LiquidSolver(_FrameStepper):
         # extrapolateMACFromWeight / combineGridVel run on grids APIC never fills), which
         # wipes the velocity below the band every step (a swirl lost ~2/3 of its speed).
         # APIC now goes through the same combine as FLIP.
+        st_dt = dt if s.st_flip else 0.0  # ST-FLIP: temporal weight over this step's slab
         if s.use_apic:
-            b.apic_map_parts_to_mac(flags, self.vel_parts, parts, self.map_weights)
+            b.apic_map_parts_to_mac(flags, self.vel_parts, parts, self.map_weights, st_dt=st_dt)
         else:
-            b.map_parts_to_mac(flags, self.vel_parts, self.vel_old, parts, self.map_weights)
+            b.map_parts_to_mac(flags, self.vel_parts, self.vel_old, parts, self.map_weights, st_dt=st_dt)
         b.extrapolate_mac_from_weight(self.vel_parts, self.map_weights, distance=2)
         b.combine_grid_vel(self.vel_parts, self.map_weights, vel, phi,
-                           narrow_band=self.COMBINE_BAND, thresh=0.0)
+                           narrow_band=self._combine_band, thresh=0.0)
         b.copy(self.vel_old, vel)
 
         into_obs = fr is not None
@@ -799,13 +865,13 @@ class LiquidSolver(_FrameStepper):
                                   phi=phi if s.quality == "HIGH" else None,
                                   surface_tension=self.surface_tension * dt,
                                   parallel_coarsening=s.quality == "HIGH").iterations
-        b.extrapolate_mac_simple(flags, vel, distance=4, into_obs=into_obs)
+        b.extrapolate_mac_simple(flags, vel, distance=self._vel_extrap, into_obs=into_obs)
         self._wall_bcs()
         if fr is None:
             b.extrapolate_mac_simple(flags, vel)
 
         b.adjust_number(parts, vel, flags, s.particle_min, s.particle_max, phi,
-                        radius_factor=s.particle_radius, narrow_band=s.particle_band_width,
+                        radius_factor=s.particle_radius, narrow_band=self._particle_band,
                         exclude=self.phi_obs)
         if s.robust_collisions:  # particles just seeded inside solids
             self._collide(None)

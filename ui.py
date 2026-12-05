@@ -24,6 +24,33 @@ def _ram_free():
         _ram[:] = [now, estimate.system_memory()[1]]
     return _ram[1]
 
+_disk = {}  # folder -> (time read, free bytes), like _ram
+
+
+def _disk_free(folder):
+    """Free bytes on the drive that holds `folder` (its nearest existing parent), or None."""
+    import os
+    import shutil
+    import time
+    now = time.monotonic()
+    hit = _disk.get(folder)
+    if hit and now - hit[0] < 2.0:
+        return hit[1]
+    p, free = folder, None
+    while p and not os.path.isdir(p) and os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+    try:
+        free = shutil.disk_usage(p).free
+    except OSError:
+        pass
+    _disk[folder] = (now, free)
+    return free
+
+
+def _gb(b):
+    return f"{b / 2**30:.1f} GB" if b >= 2**30 else f"{b / 2**20:.0f} MB"
+
+
 class _Panel(Panel):
     bl_space_type = "PROPERTIES"
     bl_region_type = "WINDOW"
@@ -119,6 +146,7 @@ class OPENBILLOW_PT_domain(_Panel):
             r = col.row()
             r.alert = plan == "none"
             r.label(text=text, icon=icon)
+        self._disk(col, context, ob, d, size, est)
         col.prop(d, "use_scene_range")
         if not d.use_scene_range:
             col.prop(d, "frame_start")
@@ -126,6 +154,24 @@ class OPENBILLOW_PT_domain(_Panel):
         col.prop(d, "cache_dir")
         col.prop(d, "refresh_vdb")
         self._status(col, ob)
+
+    @staticmethod
+    def _disk(col, context, ob, d, size, est):
+        from .openbillow import estimate
+        f0, f1 = ops.frame_range(context.scene, d)
+        liquid = d.domain_type == "LIQUID"
+        typ, ceil = estimate.disk_bytes(size, d.resolution_max, max(1, f1 - f0 + 1),
+                                        snd_max=d.sndparticle_max if liquid else 0,
+                                        output_particles=liquid and d.output_particles, **est)
+        try:
+            free = _disk_free(ops.bake_folder(ob))
+        except Exception:  # noqa: BLE001 - no folder yet (unsaved .blend): no free-space check
+            free = None
+        r = col.row()
+        r.alert = free is not None and typ > free
+        r.label(text=f"Disk ≈ {_gb(typ)} (up to {_gb(ceil)})"
+                     + (f", {_gb(free)} free" if free is not None else ""),
+                icon="ERROR" if r.alert else "NONE")
 
     def _status(self, col, ob):
         try:
@@ -162,6 +208,9 @@ class OPENBILLOW_PT_domain(_Panel):
             col.label(text=st["message"][:90])
         if st.get("vram_peak_mb"):
             col.label(text=f"Peak VRAM {st['vram_peak_mb']} MB, {st.get('sec_per_frame') or 0:.2f} s/frame")
+        if st.get("disk_total_mb") is not None:
+            col.label(text=f"Disk {_gb(st['disk_mb'] << 20)} of ≈ {_gb(st['disk_total_mb'] << 20)}"
+                           + (f", {_gb(st['disk_free_mb'] << 20)} free" if st.get("disk_free_mb") is not None else ""))
 
 
 class OPENBILLOW_PT_domain_physics(_Panel):
@@ -230,6 +279,9 @@ class OPENBILLOW_PT_domain_liquid(_Panel):
         lay.use_property_split = True
         col = lay.column()
         col.prop(d, "use_apic", text="Method")
+        col.prop(d, "use_st_flip")
+        if d.use_st_flip:
+            col.prop(d, "st_cfl")
         if d.use_apic == "FLIP":
             col.prop(d, "flip_ratio")
         for p in ("particle_number", "particle_minimum", "particle_maximum", "particle_radius",
@@ -299,7 +351,7 @@ class OPENBILLOW_PT_domain_secondary(_Panel):
                   "sndparticle_sampling", "sndparticle_potential_radius",
                   "sndparticle_sampling_wavecrest", "sndparticle_sampling_trappedair",
                   "sndparticle_life_min", "sndparticle_life_max", "sndparticle_bubble_buoyancy",
-                  "sndparticle_bubble_drag", "sndparticle_width"):
+                  "sndparticle_bubble_drag", "sndparticle_width", "sndparticle_max"):
             col.prop(d, p)
             if p == "sndparticle_antitunneling" and d.sndparticle_antitunneling == "FIXED":
                 col.prop(d, "sndparticle_antitunnel_steps")

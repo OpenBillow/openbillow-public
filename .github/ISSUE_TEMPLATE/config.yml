@@ -1,7 +1,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: Questions and how-to
-    url: https://github.com/LittleRags/openbillow-public/discussions
+    url: https://github.com/openbillow/openbillow-public/discussions
     about: Ask how to get a look, share setups, or discuss ideas.
   - name: Premium presets and paid support
     url: https://openbillow.com/

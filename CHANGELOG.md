@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.2 Early Access (2026-12-05)
+
+- Any preset that is not one of the free base presets (Scene Pack presets, or a file copied into the
+  base folder) is marked "(unlicensed)" in the Presets menu, and applying one shows a notice, when this
+  computer has no activated licence key. The preset still applies and nothing is sent anywhere.
+- Liquid: Fast (ST-FLIP) mode with a Step Size setting (default 16); the Splash preset uses it.
+- Liquid secondary particles: a Max Particles budget (default 10M, the particles with least life left
+  go first); per-frame particle files are deleted once merged.
+- Disk: an estimate in the domain panel before a bake (red when it won't fit), a projection during
+  the bake, and a pause with a checkpoint before the cache drive fills.
+- Write Particles (PLY) is now off by default.
+- The cache plays on time when the bake starts after frame 1.
+- Volume motion blur uses the right velocity units and follows the domain time scale (it was 24x
+  too long).
+- Liquid bakes on cloud GPU machines with a CPU quota no longer run 5-70x slower (one BLAS thread).
+- The Oil Fire base preset was re-authored: taller domain, more flame detail.
+
 ## 0.6.1 Early Access (2026-11-23)
 
 - Keyframes (or drivers) on a flow's strength are now followed: gas flows key Density, Temperature,

@@ -9,7 +9,15 @@ extension, in the site-packages folder the add-on passes in OPENBILLOW_DEPS
 import os
 import sys
 
-__version__ = "0.6.1-early-access"
+__version__ = "0.6.2-early-access"
+
+# One BLAS thread (CODE-LIQ-023). The only BLAS work is the small coarsest-level inverse of the pressure
+# solve, which one thread does as fast. In a container with a CPU quota (cloud pods) OpenBLAS starts a
+# thread per host CPU (48-128), the quota throttles the whole process for most of each 100 ms period, and
+# liquid bakes on an RTX 4090 pod ran 5-70x slower. Only takes effect before numpy is imported (the solver
+# process, the CLI); a value the user sets is kept.
+for _v in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
 
 _DEPS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deps")
 for _d in (_DEPS, os.environ.get("OPENBILLOW_DEPS", "")):

@@ -71,6 +71,10 @@ class OpenBillowDomain(PropertyGroup):
     domain_type_borders: StringProperty(default="GAS", options={"HIDDEN"})
     use_apic: EnumProperty(name="Method", default="FLIP", items=[
         ("FLIP", "FLIP", "Lively and splashy, but can look a little noisy."), ("APIC", "APIC", "Smoother, and keeps swirling motion better. Slightly less splashy.")], description="How the liquid is moved around. FLIP is livelier and splashier; APIC is smoother and keeps swirls better.")
+    use_st_flip: BoolProperty(name="Fast (ST-FLIP)", default=False,
+                              description="Take far fewer, larger steps per frame (about 4x faster at 128). Splashes come out slightly smaller and the liquid settles a little sooner.")
+    st_cfl: FloatProperty(name="Step Size", default=16.0, min=1.0, soft_max=20.0, max=32.0,
+                          description="How far (in cells) the fastest liquid may move in one step with Fast on. Lower is closer to the normal solver but slower; 4 keeps more of the splash.")
     flip_ratio: FloatProperty(name="FLIP Ratio", default=0.97, min=0.0, max=1.0,
                               description="Calm and smooth (0) versus lively and splashy (1). Around 0.97 suits most liquids.")
     particle_number: IntProperty(name="Particles/Cell", default=2, min=1, max=5,
@@ -137,8 +141,8 @@ class OpenBillowDomain(PropertyGroup):
                                    description="Pulls the liquid surface together, so small drops and thin streams round off. "
                                                "In N/m: water is 0.072. Only visible at small scales (a few cm) or with higher "
                                                "values. High Quality only. Bakes take much longer (smaller time steps).")
-    output_particles: BoolProperty(name="Write Particles", default=True,
-                                   description="Also save the liquid particles for every frame. Not needed for the liquid surface.")
+    output_particles: BoolProperty(name="Write Particles", default=False,
+                                   description="Also save the liquid particles for every frame (particles_####.ply), e.g. for a point cloud in Geometry Nodes. Not needed for the liquid surface or to resume; takes 3-6x the disk space of the surface.")
     use_spray_particles: BoolProperty(name="Spray", default=False,
                                       description="Add droplets that fly off the liquid when it splashes.")
     use_foam_particles: BoolProperty(name="Foam", default=False,
@@ -187,9 +191,11 @@ class OpenBillowDomain(PropertyGroup):
     sndparticle_bubble_drag: FloatProperty(name="Bubble Drag", default=0.6, min=0.0, max=100.0,
                                            description="How strongly the moving liquid carries the bubbles along.")
     sndparticle_life_min: FloatProperty(name="Life Min", default=10.0, min=0.0, max=10000.0,
-                                        description="The shortest time a particle lives before it disappears.")
+                                        description="The shortest time a particle lives before it disappears, in Blender's liquid time units: 1 unit is about 10 frames at 24 fps (10 lasts about 96 frames).")
     sndparticle_life_max: FloatProperty(name="Life Max", default=25.0, min=0.0, max=10000.0,
-                                        description="The longest time a particle lives before it disappears.")
+                                        description="The longest time a particle lives before it disappears, in Blender's liquid time units: 1 unit is about 10 frames at 24 fps (25 lasts about 240 frames).")
+    sndparticle_max: IntProperty(name="Max Particles", default=10_000_000, min=0,
+                                 description="Most spray, foam and bubble particles alive at once (0 = no limit). Past it, the ones closest to the end of their life are removed. Each particle costs 24 bytes per frame on disk, so 10 million is about 240 MB per frame.")
     sndparticle_width: FloatProperty(name="Point Width", default=0.01, min=0.0001, max=1.0, subtype="DISTANCE",
                                      description="Size of each particle point in the exported USD file, in metres.")
     mesh_generator: EnumProperty(name="Mesh Generator", default="ANISOTROPIC", update=_generator_updated,

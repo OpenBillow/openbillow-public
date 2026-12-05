@@ -201,6 +201,46 @@ def estimate_bytes(size, resolution_max, has_obstacles=False, moving_obstacles=F
     return total
 
 
+# Disk, measured on 64 bakes of the preset pack (2026-11-25). VDB grids are sparse: gas scales with the
+# domain (2-10 B per cell, 10 when smoke fills it; noise ~1 B per fine cell), liquid with its surface
+# (80-390 B x cells^(2/3), 820 for a whole-domain ocean). Checkpoints are dense: 20 B/cell (28 with
+# fire), noise 8 (15) per fine cell, 32 B per secondary particle. Secondary particles 24 B each per frame.
+# Liquid particle PLY ("Write Particles", on by default): also surface-scaled, 690-1530 B x cells^(2/3)
+# (2.7-6x the VDB).
+DISK_GAS_CELL, DISK_FIRE_CELL, DISK_NOISE_CELL = 10.0, 2.0, 1.0
+DISK_LIQUID_SURFACE = 1000.0
+DISK_TYPICAL = 0.25  # typical fill as a share of the ceiling
+CKPT_CELL, CKPT_FIRE_CELL, CKPT_NOISE_CELL, CKPT_NOISE_FIRE_CELL, CKPT_SND = 20.0, 8.0, 8.0, 7.0, 32
+SND_BYTES = 24
+SND_TYPICAL_PER_CELL = 10.0  # Foam preset at 128: ~17 alive per cell by frame 48 of 96, from 0 at the start
+PLY_SURFACE = 3000.0
+
+
+def disk_bytes(size, resolution_max, frames, liquid=False, fire=False, noise_upres=0, dimensions=3,
+               secondary=False, snd_max=0, output_particles=False, particles_per_cell=0.0,
+               keep_checkpoints=1, **_):
+    """(typical, ceiling) bytes a bake of `frames` frames needs on disk at its peak: frames,
+    secondary particles (twice while they are merged) and checkpoints (one more while a new one is
+    written). Takes the estimate_bytes keywords too and ignores the rest. The typical figure assumes a
+    quarter of the grid ceiling and SND_TYPICAL_PER_CELL secondary particles (at most the budget); the bake
+    itself projects from what it writes and pauses before a full disk."""
+    n = cells(size, resolution_max, dimensions)
+    fine = n * noise_upres ** 3 if noise_upres and not liquid else 0
+    snd = SND_BYTES * snd_max if liquid and secondary and snd_max > 0 else 0
+    snd_typ = min(snd, SND_BYTES * SND_TYPICAL_PER_CELL * n)  # small grids never reach the budget
+    if liquid:
+        grid = DISK_LIQUID_SURFACE * n ** (2.0 / 3.0)
+        ckpt = CKPT_CELL * n + (CKPT_SND * snd_max if snd else 0)
+    else:
+        grid = (DISK_GAS_CELL + (DISK_FIRE_CELL if fire else 0)) * n + DISK_NOISE_CELL * fine
+        ckpt = ((CKPT_CELL + (CKPT_FIRE_CELL if fire else 0)) * n
+                + (CKPT_NOISE_CELL + (CKPT_NOISE_FIRE_CELL if fire else 0)) * fine)
+    ply = PLY_SURFACE * n ** (2.0 / 3.0) if liquid and output_particles else 0
+    ceiling = frames * (grid + ply + 2 * snd) + (max(1, keep_checkpoints) + 1) * ckpt
+    typical = frames * (DISK_TYPICAL * (grid + ply) + 2 * snd_typ) + (max(1, keep_checkpoints) + 1) * ckpt
+    return int(typical), int(ceiling)
+
+
 def estimate_total_mb(size, resolution_max, *args, **kw):
     """estimate_bytes (same arguments) in MB plus the fixed context cost."""
     return estimate_bytes(size, resolution_max, *args, **kw) / MB + FIXED_MB

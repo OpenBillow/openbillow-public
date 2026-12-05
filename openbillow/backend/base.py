@@ -725,10 +725,12 @@ class Backend(ABC):
     # ---- liquid: particles and level set (v4) ---------------------------------
 
     @abstractmethod
-    def particles(self, capacity: int, apic: bool = False, life: bool = False) -> Particles:
+    def particles(self, capacity: int, apic: bool = False, life: bool = False,
+                  toff: bool = False) -> Particles:
         """Empty particle arrays that hold up to `capacity` particles (0 in use);
         apic=True adds the three affine rows per particle, life=True a
-        lifetime per particle (secondary particles)."""
+        lifetime per particle (secondary particles), toff=True an ST-FLIP time
+        offset per particle (0 for every new particle)."""
 
     @abstractmethod
     def particle_count(self, parts: Particles) -> int:
@@ -741,7 +743,7 @@ class Backend(ABC):
     @abstractmethod
     def set_particles(self, parts: Particles, pos: np.ndarray, vel: np.ndarray | None = None,
                       flag: np.ndarray | None = None, affine: np.ndarray | None = None,
-                      life: np.ndarray | None = None) -> None:
+                      life: np.ndarray | None = None, toff: np.ndarray | None = None) -> None:
         """Replace the contents: pos (n, 3) in cell units, vel (n, 3), flag (n,)
         of `ParticleFlags` (default 0), affine (n, 3, 3) rows cx, cy, cz (APIC
         particles only, default 0), life (n,) (life particles only, default 0).
@@ -759,6 +761,10 @@ class Backend(ABC):
     @abstractmethod
     def get_particle_life(self, parts: Particles) -> np.ndarray | None:
         """Lifetimes (n,), or None for particles made without life."""
+
+    def get_particle_toff(self, parts: Particles) -> np.ndarray | None:
+        """ST-FLIP time offsets (n,), or None for particles made without toff."""
+        raise NotImplementedError
 
     @abstractmethod
     def grid_particle_index(self, parts: Particles, shape: Shape,
@@ -861,14 +867,15 @@ class Backend(ABC):
 
     @abstractmethod
     def map_parts_to_mac(self, flags: FlagGrid, vel: MACGrid, vel_old: MACGrid,
-                         parts: Particles, weight: VectorGrid) -> None:
+                         parts: Particles, weight: VectorGrid, st_dt: float = 0.0) -> None:
         """Splat particle velocities onto the MAC faces (trilinear weights,
         weights < 1e-6 dropped), normalise; weight keeps the per-face weight
-        sums, vel_old = vel. Mantaflow `mapPartsToMAC`."""
+        sums, vel_old = vel. Mantaflow `mapPartsToMAC`. st_dt > 0 (particles with
+        toff): each weight times the ST-FLIP temporal weight W_T(-toff / st_dt)."""
 
     @abstractmethod
     def apic_map_parts_to_mac(self, flags: FlagGrid, vel: MACGrid, parts: Particles,
-                              weight: VectorGrid | None = None) -> None:
+                              weight: VectorGrid | None = None, st_dt: float = 0.0) -> None:
         """APIC splat (velocity plus affine term). Particles need apic=True.
         Mantaflow `apicMapPartsToMAC`. `weight` (optional) receives the per-face mass, for
         extrapolate_mac_from_weight / combine_grid_vel as on the FLIP path."""
@@ -969,6 +976,22 @@ class Backend(ABC):
         outside the domain (1-cell border) or in an obstacle, or clamp them
         into the grid. Mantaflow `advectInGrid(IntRK4, stopInObstacle=False)`."""
 
+    def advect_particles_st(self, parts: Particles, flags: FlagGrid, vel: MACGrid, dt: float,
+                            seed: int, jitter: float = 1.0, cfl_local: float = 1.0, max_sub: int = 64,
+                            delete_in_obstacle: bool = False, skip_new: int = 1) -> None:
+        """ST-FLIP advection: each particle moves by its jittered dt_act = clamp(dt + toff +
+        gamma (s - 1/2) dt, 0, 2 dt) in RK4 sub-steps of at most cfl_local cells, and keeps
+        toff = dt + toff - dt_act. gamma = jitter * smoothstep(|v| dt). s from (seed, index).
+        skip_new 1: NEW particles stay; 2: they move a uniform random part of dt (born inside
+        the step). End handling as advect_particles."""
+        raise NotImplementedError
+
+    def unjitter_particles(self, parts: Particles, flags: FlagGrid, vel: MACGrid,
+                           cfl_local: float = 1.0, max_sub: int = 64) -> Particles:
+        """For output: a view of parts whose positions are moved by toff (to the frame
+        time); vel and flag shared, valid until the next call. parts itself without toff."""
+        raise NotImplementedError
+
     @abstractmethod
     def push_out_of_obstacles(self, parts: Particles, phi_obs: ScalarGrid,
                               shift: float = 0.0, thresh: float = 0.0) -> None:
@@ -1031,6 +1054,11 @@ class Backend(ABC):
         neighbour ratio of every FLUID cell at least `radius` cells inside;
         everything else 0. Normals are the central-difference gradient of phi.
         Mantaflow `flipComputeSecondaryParticlePotentials`."""
+
+    def cap_particles(self, parts: Particles, max_n: int) -> int:
+        """Secondary particle budget: when more than max_n (> 0) are alive, mark the ones
+        with the least lifetime left DELETE so max_n stay. Returns how many were marked."""
+        raise NotImplementedError
 
     @abstractmethod
     def sample_secondary_particles(self, parts: Particles, flags: FlagGrid, vel: MACGrid,

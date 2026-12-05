@@ -485,6 +485,21 @@ class SecondaryMixin:
                       device=self.device)
         self._compact(parts)
 
+    def cap_particles(self, parts, max_n):
+        n = parts.n
+        if max_n <= 0 or n <= max_n:
+            return 0
+        flag = self._download(parts.flag, n)
+        alive = np.flatnonzero((flag & int(ParticleFlags.DELETE)) == 0)
+        k = len(alive) - max_n
+        if k <= 0:
+            return 0
+        life = self._download(parts.life, n)[alive]
+        drop = alive[np.argpartition(life, k - 1)[:k]]  # the k closest to the end of their life
+        flag[drop] |= int(ParticleFlags.DELETE)
+        parts.flag[:n].assign(flag)
+        return k
+
     def delete_particles_in_obstacle(self, parts, flags):
         if parts.n:
             wp.launch(_delete_in_obstacle_kernel, dim=parts.n, inputs=[parts.pos, parts.flag, flags],

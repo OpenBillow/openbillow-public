@@ -246,9 +246,34 @@ def apply(context, preset):
 
 
 # ---- operators -------------------------------------------------------------
+# The only presets that work without a licence: the free base pack that ships in the add-on. Everything else
+# (pack folders, or a file dropped into presets_base/) counts as paid. A new free preset is added here and in
+# presets_base/ (tests/test_presets.py checks that the two agree).
+FREE_PRESETS = frozenset(("foam.json", "heavy_smoke.json", "oil_fire.json", "splash.json"))
+UNLICENSED_MSG = ("'{name}' is not one of the free base presets, so it needs a licence key. It still applies, but "
+                  "please activate your key in Preferences > Add-ons > OpenBillow, or buy the Scene Pack at "
+                  "openbillow.com.")
+
+
+def unlicensed(name):
+    """True when preset `name` is not a free base preset and this computer has no active licence. Only tells
+    the user (the add-on enforces nothing and sends nothing); the store build has no activation, so it never
+    says so."""
+    if name.startswith(BASE) and name[len(BASE):] in FREE_PRESETS:
+        return False
+    try:
+        from . import activation
+    except ImportError:
+        return False
+    try:
+        return not activation.is_activated()
+    except Exception:  # preferences not ready: stay quiet rather than nag wrongly
+        return False
+
+
 def _preset_items(self, context):
     idx = installed()
-    key = json.dumps([idx, base_names()], sort_keys=True)
+    key = json.dumps([idx, base_names(), unlicensed("x/y")], sort_keys=True)
     if key != _items["key"]:
         items = []
         names = [BASE + n for n in base_names()] + [pack + "/" + f["name"] for pack, pi in (idx or {}).items()
@@ -259,7 +284,8 @@ def _preset_items(self, context):
             except (OSError, ValueError):
                 continue
             label = p.get("name") or os.path.basename(n)[:-5]
-            items.append((n, label + (" (base)" if n.startswith(BASE) else ""), p.get("description", "")))
+            items.append((n, label + (" (base)" if n.startswith(BASE) else " (unlicensed)" if unlicensed(n)
+                                      else ""), p.get("description", "")))
         items.sort(key=lambda it: it[1])
         _items.update(key=key, items=items or [("NONE", "No presets", "Scene Packs: download in the Preferences")])
     return _items["items"]
@@ -281,6 +307,8 @@ class OPENBILLOW_OT_preset_apply(Operator):
             self.report({"ERROR"}, f"Cannot read preset: {e}")
             return {"CANCELLED"}
         self.report({"INFO"} if n else {"ERROR"}, msg)
+        if n and unlicensed(self.preset):
+            self.report({"WARNING"}, UNLICENSED_MSG.format(name=os.path.basename(self.preset)[:-5]))
         return {"FINISHED"} if n else {"CANCELLED"}
 
 

@@ -59,15 +59,21 @@ def write_frame(path, frame, data, width, fps=FPS):
 
 
 def merge_frames(path, frames, types, width, fps=FPS, batch_bytes=MERGE_BATCH_BYTES):
-    """frames: {frame: per-frame file}. Writes the time-sampled file at `path`; returns its size in bytes."""
+    """frames: {frame: file holding that frame} (a per-frame file, or an earlier merged file).
+    Writes the time-sampled file at `path`; returns its size in bytes."""
+    import collections
     import os
     from pxr import Usd, UsdGeom
     fs = sorted(frames)
     st = _stage(path, fs[0], fs[-1], fps)
     prims = {t: _points(st, t, width) for t in types}
     unsaved = 0
+    shared = {p for p, n in collections.Counter(frames.values()).items() if n > 1}
+    opened = {}  # an earlier merged file serves many frames: open it once
     for f in fs:
-        src = Usd.Stage.Open(frames[f])
+        src = opened.get(frames[f]) or Usd.Stage.Open(frames[f])
+        if frames[f] in shared:
+            opened[frames[f]] = src
         for t in types:
             p = UsdGeom.Points(src.GetPrimAtPath(f"/snd/{t}"))
             pts, vel = p.GetPointsAttr().Get(f), p.GetVelocitiesAttr().Get(f)
@@ -79,6 +85,18 @@ def merge_frames(path, frames, types, width, fps=FPS, batch_bytes=MERGE_BATCH_BY
             unsaved = 0
     st.GetRootLayer().Save()
     return os.path.getsize(path)
+
+
+def frames_in(path):
+    """The frames an (earlier merged) file holds samples for."""
+    from pxr import Usd, UsdGeom
+    st = Usd.Stage.Open(path)
+    out = set()
+    for t in TYPES:
+        prim = st.GetPrimAtPath(f"/snd/{t}")
+        if prim:
+            out.update(int(round(x)) for x in UsdGeom.Points(prim).GetPointsAttr().GetTimeSamples())
+    return out
 
 
 def read_frame(path, frame, name):

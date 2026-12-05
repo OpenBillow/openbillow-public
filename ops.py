@@ -232,6 +232,8 @@ def update_volume(ob, folder, status):
                              _volume_material(ob.openbillow.domain.fire_model in ("COMBUSTION", "FLAME_FRONT", "DIFFUSION"),
                              emission_scale(ob), **_look_args(ob)))
     vol = vo.data
+    vol.velocity_unit = "SECOND"  # the VDB velocity grid is in m/s (Blender defaults to per frame: 24x blur)
+    vol.velocity_scale = ob.openbillow.domain.time_scale  # slow motion: sim m/s move less per frame
     first = os.path.join(folder, "vdb", "openbillow_%04d.vdb" % f0)
     if bpy.data.filepath:
         try:
@@ -241,8 +243,13 @@ def update_volume(ob, folder, status):
     if vol.filepath != first:
         vol.filepath = first
         vol.is_sequence = True
+    # Blender reads file `scene_frame - frame_start + 1 + frame_offset`; the files are numbered
+    # by scene frame, so a bake from f0 > 1 needs offset f0 - 1 (CODE-ADD-036). Set outside the
+    # guard so files saved with offset 0 are repaired on the next refresh.
+    if vol.frame_start != f0:
         vol.frame_start = f0
-        vol.frame_offset = 0
+    if vol.frame_offset != f0 - 1:
+        vol.frame_offset = f0 - 1
     # Hold the first/last frame outside the baked range (default CLIP leaves the Volume with no
     # grids there, and Volume to Mesh then warns "Cannot find 'phi' grid").
     if vol.sequence_mode != "EXTEND":

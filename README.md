@@ -6,7 +6,7 @@ GPU smoke, fire and liquid simulation for Blender. It follows Blender's Mantaflo
 runs on NVIDIA GPUs through [Warp](https://github.com/NVIDIA/warp), and writes
 OpenVDB sequences that Blender loads as Volume objects.
 
-**Status: v0.5.3 Early Access, smoke, fire, noise/upres and liquid (FLIP/APIC) with spray, foam and bubbles.**
+**Status: v0.6.2 Early Access, smoke, fire, noise/upres and liquid (FLIP/APIC) with spray, foam and bubbles.**
 The solver matches Mantaflow's reference scenes to within a few percent, and the Blender add-on
 (panels, bake, resume, cancel, presets, support, updates) works. Changes are in [CHANGELOG.md](CHANGELOG.md).
 
@@ -25,7 +25,7 @@ The solver matches Mantaflow's reference scenes to within a few percent, and the
 You can also drag the zip onto the Blender window.
 
 **From a zip** (offline): download `openbillow-<version>.zip` from the
-[GitHub releases](https://github.com/LittleRags/openbillow-public/releases/latest), then Edit > Preferences
+[GitHub releases](https://github.com/openbillow/openbillow-public/releases/latest), then Edit > Preferences
 > Get Extensions > the arrow menu (top right) > **Install from Disk…**. Or build it yourself
 with `blender --command extension build` from this repository. Zip installs use the add-on's own update button.
 
@@ -49,7 +49,7 @@ The add-on and the solver are free and open source (GPL-3.0-or-later): smoke, fi
 noise/upres, obstacles, quality modes, and a **base pack of ready-made presets** built into
 the add-on. No key, no sign-up, no download.
 
-Optional, paid ($10 in early access) at https://openbillow.com/:
+Optional, paid (£20) at https://openbillow.com/:
 - the **premium preset pack** (hero looks such as Campfire, Explosion, Fuel Fire, Honey, with
   their materials), downloaded with a licence key;
 - **support** from inside Blender (*Send support request*).
@@ -254,7 +254,7 @@ on its first bake (see above), so expect frame 1 to take about 25 s there.
 
 ## Licence
 
-GPL-3.0-or-later (see [LICENSE](https://github.com/LittleRags/openbillow-public/blob/main/LICENSE)). Files copied from Blender and
+GPL-3.0-or-later (see [LICENSE](https://github.com/openbillow/openbillow-public/blob/main/LICENSE)). Files copied from Blender and
 Mantaflow keep their original licence headers (GPL-2.0-or-later and
 Apache-2.0). The add-on, including its base presets, is free under the GPL. The premium
 preset pack and in-add-on support are a paid option (see *What is free, what is paid*); the

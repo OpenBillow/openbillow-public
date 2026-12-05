@@ -59,6 +59,7 @@ class WarpParticles:
     cy: wp.array | None = None
     cz: wp.array | None = None
     life: wp.array | None = None  # secondary particles: lifetime (capacity,) float32, or None
+    toff: wp.array | None = None  # ST-FLIP: time offset (capacity,) float32 (solver time units), or None
     scratch: dict = field(default_factory=dict, repr=False)  # work arrays, see _slot_scratch
 
     @property
@@ -521,11 +522,23 @@ def _axis_weight(x: float, n: int, a: int):
     return 0.0
 
 
+@wp.func
+def _st_weight(toff: wp.array(dtype=wp.float32), t: int, inv_dt: float):
+    # ST-FLIP temporal P2G weight W_T(tau) = 35/16 poly6(tau - 1/2), tau = -toff / dt: one-sided,
+    # peaks at the slab end (Braun et al. 2026, eq. 19). tau past 1/2 (rare clamping) keeps
+    # the peak weight instead of dropping the particle.
+    tau = wp.min(-toff[t] * inv_dt, 0.5)
+    r = tau - 0.5
+    q = wp.max(1.0 - r * r, 0.0)
+    return 2.1875 * q * q * q
+
+
 @wp.kernel
 def _p2g_kernel(start: wp.array3d(dtype=wp.int32), sorted_idx: wp.array(dtype=wp.int32),
                 total: wp.array(dtype=wp.int32), pos: wp.array(dtype=wp.vec3),
                 pvel: wp.array(dtype=wp.vec3), vel: wp.array4d(dtype=wp.float32),
-                weight: wp.array4d(dtype=wp.float32)):
+                weight: wp.array4d(dtype=wp.float32), toff: wp.array(dtype=wp.float32),
+                use_t: int, inv_dt: float):
     # knMapLinearVec3ToMACGrid -> setInterpolMAC; weight per corner = wy * (wx * wz). Each face
     # gathers its particles through the index, so the order of its sum is the same on every run.
     i, j, k = wp.tid()
@@ -549,6 +562,8 @@ def _p2g_kernel(start: wp.array3d(dtype=wp.int32), sorted_idx: wp.array(dtype=wp
                     p = pos[t]
                     w = (_axis_weight(shift(p, c, 1), ny, j)
                          * (_axis_weight(shift(p, c, 0), nx, i) * _axis_weight(shift(p, c, 2), nz, k)))
+                    if use_t != 0:
+                        w = w * _st_weight(toff, t, inv_dt)
                     wsum = wsum + w
                     vsum = vsum + w * pvel[t][c]
         weight[i, j, k, c] = wsum
@@ -623,7 +638,8 @@ def _apic_p2g_kernel(start: wp.array3d(dtype=wp.int32), sorted_idx: wp.array(dty
                      total: wp.array(dtype=wp.int32), pos: wp.array(dtype=wp.vec3),
                      pvel: wp.array(dtype=wp.vec3), cx: wp.array(dtype=wp.vec3),
                      cy: wp.array(dtype=wp.vec3), cz: wp.array(dtype=wp.vec3),
-                     vel: wp.array4d(dtype=wp.float32), mass: wp.array4d(dtype=wp.float32)):
+                     vel: wp.array4d(dtype=wp.float32), mass: wp.array4d(dtype=wp.float32),
+                     toff: wp.array(dtype=wp.float32), use_t: int, inv_dt: float):
     # knApicMapLinearVec3ToMACGrid, gathered per face through the index.
     i, j, k = wp.tid()
     nx = vel.shape[0]
@@ -654,6 +670,11 @@ def _apic_p2g_kernel(start: wp.array3d(dtype=wp.int32), sorted_idx: wp.array(dty
                         if di >= 0 and di <= 1 and dj >= 0 and dj <= 1 and dk >= 0 and dk <= 1:
                             aff = wp.where(comp == 0, cx[t], wp.where(comp == 1, cy[t], cz[t]))
                             w, a, c = _apic_share(p, pvel[t][comp], aff, fc, cc, comp, di, dj, dk)
+                            if use_t != 0:
+                                wt = _st_weight(toff, t, inv_dt)
+                                w = w * wt
+                                a = a * wt
+                                c = c * wt
                             msum = msum + w
                             vsum = vsum + a
                             vsum = vsum + c
@@ -681,6 +702,11 @@ def _apic_p2g_kernel(start: wp.array3d(dtype=wp.int32), sorted_idx: wp.array(dty
                                         if _face_index(nx, ny, nz, fc, cc, comp, wp.vec3i(0, 0, 0)) == base:
                                             aff = wp.where(comp == 0, cx[t], wp.where(comp == 1, cy[t], cz[t]))
                                             w, a, c = _apic_share(p, pvel[t][comp], aff, fc, cc, comp, di, dj, dk)
+                                            if use_t != 0:
+                                                wt = _st_weight(toff, t, inv_dt)
+                                                w = w * wt
+                                                a = a * wt
+                                                c = c * wt
                                             msum = msum + w
                                             vsum = vsum + a
                                             vsum = vsum + c
@@ -1078,6 +1104,94 @@ def _advect_rk4_kernel(pos: wp.array(dtype=wp.vec3), flag: wp.array(dtype=wp.int
             for a in range(3):
                 p[a] = wp.clamp(p[a], 0.0, float(flags.shape[a] - 1))
     pos[t] = p
+
+
+@wp.func
+def _rk4_step(vel: wp.array4d(dtype=wp.float32), flags: wp.array3d(dtype=wp.int32), x0: wp.vec3,
+              h: float, delete_obs: int):
+    # One RK4 step of length h (cells = vel * h); w = 1 when a stage lands in an obstacle.
+    k1 = mac_interp(vel, x0) * h
+    k2 = mac_interp(vel, x0 + 0.5 * k1) * h
+    k3 = mac_interp(vel, x0 + 0.5 * k2) * h
+    k4 = mac_interp(vel, x0 + k3) * h
+    blocked = int(0)
+    if delete_obs != 0:
+        if _blocked(flags, x0 + 0.5 * k1) or _blocked(flags, x0 + 0.5 * k2) or _blocked(flags, x0 + k3):
+            blocked = 1
+    return x0 + wp.float32(1.0 / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4), blocked
+
+
+@wp.func
+def _advect_local(vel: wp.array4d(dtype=wp.float32), flags: wp.array3d(dtype=wp.int32), x0: wp.vec3,
+                  dt: float, cfl_local: float, max_sub: int, delete_obs: int):
+    # Advect by dt (may be negative) in sub-steps that move at most cfl_local cells each
+    # (ST-FLIP locally sub-stepped advection); the last allowed sub-step takes the rest.
+    p = x0
+    rem = wp.abs(dt)
+    sgn = wp.where(dt < 0.0, -1.0, 1.0)
+    blocked = int(0)
+    for it in range(max_sub):
+        if rem > 0.0 and blocked == 0:
+            speed = wp.length(mac_interp(vel, p))
+            h = rem
+            if speed * h > cfl_local and it < max_sub - 1:
+                h = cfl_local / speed
+            p, blocked = _rk4_step(vel, flags, p, sgn * h, delete_obs)
+            rem = rem - h
+    return p, blocked
+
+
+@wp.kernel
+def _advect_st_kernel(pos: wp.array(dtype=wp.vec3), pvel: wp.array(dtype=wp.vec3),
+                      flag: wp.array(dtype=wp.int32), toff: wp.array(dtype=wp.float32),
+                      flags: wp.array3d(dtype=wp.int32), vel: wp.array4d(dtype=wp.float32),
+                      dt: float, jitter: float, seed: int, cfl_local: float, max_sub: int,
+                      delete_obs: int, skip_new: int):
+    # ST-FLIP advection (Braun et al. 2026, eqs. 10-11, Algorithm 1 lines 24-28): each particle
+    # moves by its own dt_act = clamp(dt + toff + gamma (s - 1/2) dt, 0, 2 dt) and carries the
+    # rest; gamma = jitter * smoothstep(0, 1, |v| dt / dx) calms quiet surfaces.
+    # skip_new 2: a particle seeded this step (inflow) was born at a uniform random time in
+    # the step and moves only the rest of it, so the emission is spread along the stream
+    # instead of leaving one slug per step.
+    t = wp.tid()
+    f = flag[t]
+    if (f & PDELETE) != 0 or (skip_new == 1 and (f & PNEW) != 0):
+        return
+    state = wp.rand_init(seed, t)
+    if skip_new == 2 and (f & PNEW) != 0:
+        dta = wp.randf(state) * dt
+    else:
+        x = wp.clamp(wp.length(pvel[t]) * dt, 0.0, 1.0)
+        g = jitter * x * x * (3.0 - 2.0 * x)
+        xi = wp.randf(state) - 0.5
+        off = toff[t]
+        dta = wp.clamp(dt + off + g * xi * dt, 0.0, 2.0 * dt)
+        toff[t] = dt + off - dta
+    p, blocked = _advect_local(vel, flags, pos[t], dta, cfl_local, max_sub, delete_obs)
+    if delete_obs != 0:
+        if blocked != 0 or _blocked(flags, p):
+            flag[t] = f | PDELETE
+    else:
+        c = cell_of(p, wp.vec3i(flags.shape[0], flags.shape[1], flags.shape[2]))
+        if c[0] < 0:
+            for a in range(3):
+                p[a] = wp.clamp(p[a], 0.0, float(flags.shape[a] - 1))
+    pos[t] = p
+
+
+@wp.kernel
+def _unjitter_kernel(pos: wp.array(dtype=wp.vec3), flag: wp.array(dtype=wp.int32),
+                     toff: wp.array(dtype=wp.float32), flags: wp.array3d(dtype=wp.int32),
+                     vel: wp.array4d(dtype=wp.float32), cfl_local: float, max_sub: int,
+                     out: wp.array(dtype=wp.vec3)):
+    # Output only: move each particle by its time offset so all sit at the frame time.
+    t = wp.tid()
+    p = pos[t]
+    if (flag[t] & PDELETE) == 0 and toff[t] != 0.0:
+        p, blocked = _advect_local(vel, flags, p, toff[t], cfl_local, max_sub, 0)
+        for a in range(3):
+            p[a] = wp.clamp(p[a], 0.0, float(flags.shape[a] - 1))
+    out[t] = p
 
 
 @wp.kernel
@@ -1511,7 +1625,7 @@ class LiquidMixin:
     def particle_capacity(self, parts):
         return parts.capacity
 
-    def particles(self, capacity, apic=False, life=False):
+    def particles(self, capacity, apic=False, life=False, toff=False):
         d = self.device
         cap = max(int(capacity), 1)
         parts = WarpParticles(wp.zeros(cap, dtype=wp.vec3, device=d),
@@ -1521,14 +1635,17 @@ class LiquidMixin:
             parts.cx, parts.cy, parts.cz = (wp.zeros(cap, dtype=wp.vec3, device=d) for _ in range(3))
         if life:
             parts.life = wp.zeros(cap, dtype=wp.float32, device=d)
+        if toff:
+            parts.toff = wp.zeros(cap, dtype=wp.float32, device=d)
         self._allocated += cap * self._bytes_per_particle(parts)
         return parts
 
     @staticmethod
     def _bytes_per_particle(parts):
-        return 28 + (36 if parts.cx is not None else 0) + (4 if parts.life is not None else 0)
+        return (28 + (36 if parts.cx is not None else 0) + (4 if parts.life is not None else 0)
+                + (4 if parts.toff is not None else 0))
 
-    def set_particles(self, parts, pos, vel=None, flag=None, affine=None, life=None):
+    def set_particles(self, parts, pos, vel=None, flag=None, affine=None, life=None, toff=None):
         pos = np.asarray(pos, np.float32).reshape(-1, 3)
         n = pos.shape[0]
         if n > parts.capacity:
@@ -1547,6 +1664,10 @@ class LiquidMixin:
         if parts.life is not None and n:
             parts.life[:n].assign(np.zeros(n, np.float32) if life is None
                                   else np.asarray(life, np.float32).reshape(n))
+        if parts.toff is not None:  # slots past n stay 0: new particles start in sync
+            parts.toff.zero_()
+            if n and toff is not None:
+                parts.toff[:n].assign(np.asarray(toff, np.float32).reshape(n))
         parts.n = n
 
     @staticmethod
@@ -1572,6 +1693,9 @@ class LiquidMixin:
 
     def get_particle_life(self, parts):
         return None if parts.life is None else self._download(parts.life, parts.n)
+
+    def get_particle_toff(self, parts):
+        return None if parts.toff is None else self._download(parts.toff, parts.n)
 
     def grid_particle_index(self, parts, shape, scale=1.0, transient=False, clamp=False):
         # clamp: file a particle outside the grid under the nearest cell instead of leaving it out.
@@ -1755,7 +1879,7 @@ class LiquidMixin:
 
     # ---- particle/grid transfer ----
 
-    def map_parts_to_mac(self, flags, vel, vel_old, parts, weight):
+    def map_parts_to_mac(self, flags, vel, vel_old, parts, weight, st_dt=0.0):
         dev = self.device
         vel.zero_()
         weight.zero_()
@@ -1765,11 +1889,19 @@ class LiquidMixin:
             index = self.grid_particle_index(parts, vel.shape, clamp=True)
             wp.launch(_p2g_kernel, dim=vel.shape,
                       inputs=[index.start, index.sorted, index.total, parts.pos, parts.vel,
-                              f4(vel), f4(weight)], device=dev)
+                              f4(vel), f4(weight), *self._st_args(parts, st_dt)], device=dev)
         wp.launch(_stomp_divide_kernel, dim=vel.shape, inputs=[vel, weight, vel_old, VECTOR_EPSILON],
                   device=dev)
 
-    def apic_map_parts_to_mac(self, flags, vel, parts, weight=None):
+    def _st_args(self, parts, st_dt):
+        """toff, use_t, 1/dt for the P2G kernels (ST-FLIP temporal weight when st_dt > 0)."""
+        if st_dt > 0.0 and parts.toff is not None:
+            return parts.toff, 1, float(np.float32(1.0 / st_dt))
+        if getattr(self, "_dummy_f1", None) is None:
+            self._dummy_f1 = wp.zeros(1, dtype=wp.float32, device=self.device)
+        return self._dummy_f1, 0, 0.0
+
+    def apic_map_parts_to_mac(self, flags, vel, parts, weight=None, st_dt=0.0):
         if parts.cx is None:
             raise ValueError("apic_map_parts_to_mac: particles were made without apic=True")
         dev = self.device
@@ -1780,7 +1912,8 @@ class LiquidMixin:
             index = self.grid_particle_index(parts, vel.shape)
             wp.launch(_apic_p2g_kernel, dim=vel.shape,
                       inputs=[index.start, index.sorted, index.total, parts.pos, parts.vel,
-                              parts.cx, parts.cy, parts.cz, f4(vel), f4(mass)], device=dev)
+                              parts.cx, parts.cy, parts.cz, f4(vel), f4(mass),
+                              *self._st_args(parts, st_dt)], device=dev)
         wp.launch(_stomp_divide_kernel, dim=vel.shape, inputs=[vel, mass, vel, VECTOR_EPSILON],
                   device=dev)
 
@@ -1893,6 +2026,7 @@ class LiquidMixin:
         nflag = wp.zeros(cap, dtype=wp.int32, device=dev)
         naff = [wp.empty(cap, dtype=wp.vec3, device=dev) for _ in range(3)] if apic else []
         nlife = wp.empty(cap, dtype=wp.float32, device=dev) if parts.life is not None else None
+        ntoff = wp.zeros(cap, dtype=wp.float32, device=dev) if parts.toff is not None else None
         if n:
             wp.launch(_compact_kernel, dim=n, inputs=[alive, slot, parts.pos, parts.vel, parts.flag,
                                                       npos, nvel, nflag], device=dev)
@@ -1901,7 +2035,10 @@ class LiquidMixin:
             if nlife is not None:
                 wp.launch(_compact_float_kernel, dim=n, inputs=[alive, slot, parts.life, nlife],
                           device=dev)
-        parts.pos, parts.vel, parts.flag, parts.life = npos, nvel, nflag, nlife
+            if ntoff is not None:
+                wp.launch(_compact_float_kernel, dim=n, inputs=[alive, slot, parts.toff, ntoff],
+                          device=dev)
+        parts.pos, parts.vel, parts.flag, parts.life, parts.toff = npos, nvel, nflag, nlife, ntoff
         if apic:
             parts.cx, parts.cy, parts.cz = naff
         self._allocated += (cap - old_cap) * self._bytes_per_particle(parts)
@@ -1948,7 +2085,8 @@ class LiquidMixin:
         cap = max(need, int(old_cap * 1.5))
         n = parts.n
         names = (("pos", "vel", "flag") + (("cx", "cy", "cz") if parts.cx is not None else ())
-                 + (("life",) if parts.life is not None else ()))
+                 + (("life",) if parts.life is not None else ())
+                 + (("toff",) if parts.toff is not None else ()))
         for name in names:
             old = getattr(parts, name)
             new = wp.zeros(cap, dtype=old.dtype, device=self.device)
@@ -2003,6 +2141,27 @@ class LiquidMixin:
             wp.launch(_advect_rk4_kernel, dim=parts.n,
                       inputs=[parts.pos, parts.flag, flags, f4(vel), float(dt),
                               int(delete_in_obstacle), int(skip_new)], device=self.device)
+
+    def advect_particles_st(self, parts, flags, vel, dt, seed, jitter=1.0, cfl_local=1.0,
+                            max_sub=64, delete_in_obstacle=False, skip_new=True):
+        if parts.toff is None:
+            raise ValueError("advect_particles_st: particles were made without toff=True")
+        if parts.n:
+            wp.launch(_advect_st_kernel, dim=parts.n,
+                      inputs=[parts.pos, parts.vel, parts.flag, parts.toff, flags, f4(vel), float(dt),
+                              float(jitter), int(seed) & 0x7FFFFFFF, float(cfl_local), int(max_sub),
+                              int(delete_in_obstacle), int(skip_new)], device=self.device)
+
+    def unjitter_particles(self, parts, flags, vel, cfl_local=1.0, max_sub=64):
+        if parts.toff is None:
+            return parts
+        out = WarpParticles(self._slot_scratch(parts, "unjitter", parts.n, wp.vec3), parts.vel, parts.flag,
+                            n=parts.n)
+        if parts.n:
+            wp.launch(_unjitter_kernel, dim=parts.n,
+                      inputs=[parts.pos, parts.flag, parts.toff, flags, f4(vel), float(cfl_local),
+                              int(max_sub), out.pos], device=self.device)
+        return out
 
     def push_out_of_obstacles(self, parts, phi_obs, shift=0.0, thresh=0.0):
         if parts.n:
