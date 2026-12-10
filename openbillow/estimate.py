@@ -8,6 +8,7 @@ exactly linear; with a moving obstacle 160 (moving only) and 168 (moving +
 static), also linear; fire adds 20. Noise was measured the same way (upres 2 and 4,
 64-192/256, smoke and fire; tests/measure_vram.py plume). `FIXED_MB` is the CUDA context + Warp modules (measured
 ~200 MB over a bare process; rounded up). Mesh BVHs are KBs and ignored."""
+import math
 import os
 import sys
 
@@ -27,8 +28,8 @@ PER_CELL_COMBUSTION = 4  # COMBUSTION: the expansion (divergence) grid
 PER_CELL_FLAME_FRONT = 40
 # DIFFUSION on top of COMBUSTION (CODE-GAS-037): lift, face weights (MAC) and the weighted pressure matrix as
 # FLAME_FRONT (28), plus sig, k_sgs, the source rate, 3 vec3 transport buffers and the vec3 outflow limiter
-# (60, CODE-GAS-046). Not yet measured.
-PER_CELL_MIXTURE_FRACTION = 88
+# (60, CODE-GAS-046), plus the luminous soot grid (4, 2026-12-09). Not yet measured.
+PER_CELL_MIXTURE_FRACTION = 92
 # FLAME_FRONT / DIFFUSION viscosity (CODE-GAS-029): the nu grid and the diffusion CG work grids (4 vec3).
 PER_CELL_GAS_VISCOSITY = 4 + 48
 PER_CELL_HIGH_QUALITY = 12  # quality HIGH (advection-reflection): the unprojected velocity (MAC)
@@ -55,6 +56,9 @@ NOISE_TILE_BYTES = 128 ** 3 * 12
 # about 1.25x the live count (CODE-LIQ-002).
 PER_CELL_LIQUID = 190
 PER_CELL_LIQUID_APIC = 166
+# APIC: a fixed part that does not grow with the grid (64^3 dam measured 27.1 MB against 23.7
+# per-cell, 2026-12-05; at 192^3 the per-cell figure is already 6 % over).
+APIC_FIXED = int(2.5 * 1024 * 1024)
 PER_PARTICLE_SORT = 15
 PER_PARTICLE = 40 + PER_PARTICLE_SORT
 PER_PARTICLE_APIC = 88 + PER_PARTICLE_SORT
@@ -70,6 +74,10 @@ PER_CELL_ANISO_MESH = 18
 # and a position/flag copy with up to one ghost each (2 x 16 B), on 1.25 x the live count, plus
 # the mesh index sort pairs for the ghosts; ~0.3 live particles per domain cell, counted not measured.
 PER_CELL_WALL_CONTACT = 20
+# Liquid colour (CODE-LIQ-030), counted: flow colour + flow level set (16 B), the interior colour
+# and its weight (16 B), the fixed-point splat (32 B), colour/mask and dilation ping-pong (32 B),
+# the advection scratch (32 B); 12 B per particle slot on about 0.3 x 1.25 live particles per cell.
+PER_CELL_COLOUR = 133
 # Secondary particles: phi_tmp + vel_tmp per simulation cell; flags, 4 potential/ratio grids,
 # phi, phi_obs, vel per particle-grid cell (x scale^3, plus phi_out); 32 B per particle
 # (pos, vel, flag, life) with growth headroom. The count is a rough budget (dam at f60: 16/cell at
@@ -151,7 +159,8 @@ def estimate_bytes(size, resolution_max, has_obstacles=False, moving_obstacles=F
                    force_fields=False, dimensions=3, fractions=False, guiding=False, combustion=False, flame_front=False,
                    gas_viscosity=False, mixture_fraction=False,
                    high_quality=False, snd_multiple=False, aniso_mesh=False, wall_contact=False,
-                   initial_velocity=False, flow_levelsets=0, guide_cells=0):
+                   initial_velocity=False, flow_levelsets=0, guide_cells=0, wall_pad=(0, 0, 0),
+                   liquid_source_bytes=0, colour=False, ink=None):
     """Bytes the solver allocates on the device (excluding the context).
     noise_upres 0 = noise off. liquid=True: a liquid domain (fire and noise
     ignored) with `particles_per_cell` from liquid_particles_per_cell and the
@@ -162,16 +171,20 @@ def estimate_bytes(size, resolution_max, has_obstacles=False, moving_obstacles=F
     flame_front=True (with fire): FLAME_FRONT on top of it; mixture_fraction=True (with fire): DIFFUSION on top
     of it; gas_viscosity=True with either: its viscosity solve.
     high_quality=True: gas quality HIGH (ignored for liquid). aniso_mesh=True: liquid meshed
-    with the High Quality (anisotropic) generator. wall_contact=True: mesh_wall_contact on (Final or
-    High Quality). initial_velocity=True: a flow has an initial
+    with the High Quality (anisotropic) generator. wall_contact=True: mesh_wall_contact on (any generator;
+    Union since schema 31). initial_velocity=True: a flow has an initial
     velocity; flow_levelsets (0-3): the extra liquid flow level sets; guide_cells: cell count of the parent's
-    guide grid for a domain-guided bake (0: assume the same as this domain).
+    guide grid for a domain-guided bake (0: assume the same as this domain). wall_pad (liquid):
+    extra cells per axis from walls_outside (CODE-LIQ-027), wall layers on the closed sides.
+    colour=True (liquid): Liquid Color on (CODE-LIQ-030).
     """
     n = cells(size, resolution_max, dimensions)
+    if liquid and any(wall_pad):
+        n = math.prod(a + int(p) for a, p in zip(grid_shape(size, resolution_max, dimensions), wall_pad))
     guide_extra = PER_CELL_GUIDE_VEL * (guide_cells - n) if guiding and guide_cells else 0
     if liquid:
         per = PER_CELL_LIQUID_APIC if apic else PER_CELL_LIQUID
-        return int(n * (per + (PER_CELL_MOVING if moving_obstacles else 0)
+        return int((APIC_FIXED if apic else 0) + n * (per + (PER_CELL_MOVING if moving_obstacles else 0)
                         + (PER_CELL_VISCOSITY if viscosity else 0)
                         + (PER_CELL_VISCOSITY_COUPLED if viscosity_coupled else 0)
                         + (PER_CELL_DIFFUSION if diffusion else 0)
@@ -183,6 +196,7 @@ def estimate_bytes(size, resolution_max, has_obstacles=False, moving_obstacles=F
                         + PER_MESH_CELL * max(1, int(mesh_scale)) ** 3
                         + (PER_CELL_ANISO_MESH if aniso_mesh else 0)
                         + (PER_CELL_WALL_CONTACT if wall_contact else 0)
+                        + (PER_CELL_COLOUR if colour else 0)
                         + ((PER_CELL_SND + PER_SND_GRID_CELL * max(1, int(particle_scale)) ** 3
                             + SND_PARTICLES_PER_CELL * (6.4 if snd_multiple else 1) * max(1, int(particle_scale)) ** 3
                             * (SND_SCALE_BOOST if int(particle_scale) > 1 else 1)
@@ -195,6 +209,11 @@ def estimate_bytes(size, resolution_max, has_obstacles=False, moving_obstacles=F
                  + (PER_CELL_GAS_VISCOSITY if fire and (flame_front or mixture_fraction) and gas_viscosity else 0) + (PER_CELL_FORCES if force_fields else 0)
                  + (PER_CELL_GUIDING if guiding else 0) + (PER_CELL_HIGH_QUALITY if high_quality else 0)
                  + (PER_CELL_INVEL if initial_velocity else 0))
+    total += int(liquid_source_bytes)  # CODE-SOL-026: two liquid surface frames per liquid-source flow
+    if ink:  # CODE-GAS-055: (sampling, upres)
+        total += int(n * (PER_CELL_INK + ink[1] ** 3 * 4 + ink_particles_per_cell(ink) * PER_INK_PARTICLE))
+        if len(ink) > 2 and ink[2] > 1:  # CODE-GAS-056: colour grid + before-copy per cell, an id per particle
+            total += int(n * (8 + ink_particles_per_cell(ink) * 4))
     if noise_upres:
         total += (NOISE_TILE_BYTES + n * PER_CELL_NOISE_LOW
                   + n * noise_upres ** 3 * (PER_CELL_NOISE + (PER_CELL_NOISE_FIRE if fire else 0)))
@@ -216,9 +235,20 @@ SND_TYPICAL_PER_CELL = 10.0  # Foam preset at 128: ~17 alive per cell by frame 4
 PLY_SURFACE = 3000.0
 
 
+# Ink (CODE-GAS-055): per cell an int32 count, int32 offset and int64 fixed-point density; a float fine
+# grid of upres^3 cells for the VDB; 12 B per particle (position), x1.5 for the growth reserve. The
+# particle count depends on how much ink the flows emit: INK_FILL of the domain at density 1 is an
+# assumption (the 3 mm drop in a 7 x 7 x 11 cm glass fills about 0.3% after a frame of emission).
+PER_CELL_INK, PER_INK_PARTICLE, INK_FILL = 16, 18, 0.01
+
+
+def ink_particles_per_cell(ink) -> float:
+    return INK_FILL * ink[0] ** 3 if ink else 0.0
+
+
 def disk_bytes(size, resolution_max, frames, liquid=False, fire=False, noise_upres=0, dimensions=3,
                secondary=False, snd_max=0, output_particles=False, particles_per_cell=0.0,
-               keep_checkpoints=1, **_):
+               keep_checkpoints=1, ink=None, **_):
     """(typical, ceiling) bytes a bake of `frames` frames needs on disk at its peak: frames,
     secondary particles (twice while they are merged) and checkpoints (one more while a new one is
     written). Takes the estimate_bytes keywords too and ignores the rest. The typical figure assumes a
@@ -226,6 +256,8 @@ def disk_bytes(size, resolution_max, frames, liquid=False, fire=False, noise_upr
     itself projects from what it writes and pauses before a full disk."""
     n = cells(size, resolution_max, dimensions)
     fine = n * noise_upres ** 3 if noise_upres and not liquid else 0
+    if ink and not liquid:  # the fine VDB density; the particles go in the checkpoint
+        fine = n * ink[1] ** 3
     snd = SND_BYTES * snd_max if liquid and secondary and snd_max > 0 else 0
     snd_typ = min(snd, SND_BYTES * SND_TYPICAL_PER_CELL * n)  # small grids never reach the budget
     if liquid:
@@ -234,11 +266,53 @@ def disk_bytes(size, resolution_max, frames, liquid=False, fire=False, noise_upr
     else:
         grid = (DISK_GAS_CELL + (DISK_FIRE_CELL if fire else 0)) * n + DISK_NOISE_CELL * fine
         ckpt = ((CKPT_CELL + (CKPT_FIRE_CELL if fire else 0)) * n
-                + (CKPT_NOISE_CELL + (CKPT_NOISE_FIRE_CELL if fire else 0)) * fine)
+                + ((CKPT_NOISE_CELL + (CKPT_NOISE_FIRE_CELL if fire else 0)) * fine if noise_upres else 0)
+                + 12 * ink_particles_per_cell(ink) * n)
     ply = PLY_SURFACE * n ** (2.0 / 3.0) if liquid and output_particles else 0
     ceiling = frames * (grid + ply + 2 * snd) + (max(1, keep_checkpoints) + 1) * ckpt
     typical = frames * (DISK_TYPICAL * (grid + ply) + 2 * snd_typ) + (max(1, keep_checkpoints) + 1) * ckpt
     return int(typical), int(ceiling)
+
+
+# Thin film (CODE-LIQ-032): a 2D floor grid, so its own estimates.
+FILM_COARSEST = 6     # backend/warp_thin_film.COARSEST
+FILM_LEVEL_CELL = 36  # per multigrid level cell: nine float32 grids
+FILM_FINE_CELL = 32   # finest level only: hn, bco, inflow (float32), h, hn64 (float64)
+FILM_DISK_VOXEL = 4.0  # bytes per active voxel of the level set, uncompressed (ceiling)
+FILM_DISK_COLUMN = 6.0  # measured bytes per floor column of a compressed frame (12 x 10 cm puddle test, 2026-12-07)
+FILM_HOST_VOXEL = 12   # phi array (4) and its OpenVDB tree while a frame is written
+
+
+def film_bytes(shape) -> int:
+    """Device bytes of ThinFilmSolver on an nx x ny floor grid (its nbytes(), plus the inflow map)."""
+    nx, ny = (int(a) for a in shape)
+    total = FILM_FINE_CELL * nx * ny
+    while True:
+        total += FILM_LEVEL_CELL * nx * ny
+        if min(nx, ny) <= FILM_COARSEST:
+            return total
+        nx, ny = (nx + 1) // 2, (ny + 1) // 2
+
+
+def film_total_mb(shape) -> float:
+    return film_bytes(shape) / MB + FIXED_MB
+
+
+def film_host_bytes(shape, nz) -> int:
+    """System RAM for writing one frame: the nz-layer phi grid and its tree, plus the float64
+    height and depth maps."""
+    n = int(shape[0]) * int(shape[1])
+    return n * (FILM_HOST_VOXEL * int(nz) + 32)
+
+
+def film_disk_bytes(shape, frames, band=3.0, keep_checkpoints=1):
+    """(typical, ceiling) bytes on disk. A frame keeps about 2 band + 2 active voxels a column (the
+    band around the floor or the film surface), which compress well: typical is the measured
+    FILM_DISK_COLUMN, the ceiling uncompressed. A checkpoint is the float64 height map."""
+    n = int(shape[0]) * int(shape[1])
+    ckpt = (max(1, keep_checkpoints) + 1) * 8 * n
+    return (int(frames * FILM_DISK_COLUMN * n + ckpt),
+            int(frames * FILM_DISK_VOXEL * n * (2.0 * band + 2.0) + ckpt))
 
 
 def estimate_total_mb(size, resolution_max, *args, **kw):
@@ -296,7 +370,7 @@ def managed_budget(vram_free, ram_free):
 
 
 def host_bytes(size, resolution_max, fire=False, noise_upres=0, liquid=False, particles_per_cell=0.0,
-               mesh_scale=1, dimensions=3, **_):
+               mesh_scale=1, dimensions=3, ink=None, **_):
     """Peak system RAM (bytes) a bake needs beside the solver's grids, whatever the device: the larger
     of writing a frame (vdb_io, grids fully active, the worst case for the OpenVDB trees) and saving
     a checkpoint; the two never overlap. Takes estimate_bytes' keywords."""
@@ -305,12 +379,13 @@ def host_bytes(size, resolution_max, fire=False, noise_upres=0, liquid=False, pa
         m = n * max(1, int(mesh_scale)) ** 3
         write = max(HOST_LEVELSET * m + n, HOST_TREE * m + (HOST_VELOCITY + HOST_TREE) * n)
         return int(max(write, n * HOST_LIQUID_STATE + n * particles_per_cell * HOST_PARTICLE))
-    hi = n * noise_upres ** 3 if noise_upres else n
+    hi = n * noise_upres ** 3 if noise_upres else n * ink[1] ** 3 if ink else n
     fog = 2 if fire else 1  # density, and flame with fire: at the noise resolution if there is noise
     write = max(HOST_LEVELSET * hi + n, fog * HOST_TREE * hi + (HOST_VELOCITY + HOST_TREE) * n)
     state = n * (HOST_GAS_STATE + (HOST_FIRE_STATE if fire else 0))
     if noise_upres:
         state += n * HOST_NOISE_UV + hi * 4 * (3 if fire else 1)
+    state += 12 * ink_particles_per_cell(ink) * n
     return int(max(write, state))
 
 

@@ -183,6 +183,29 @@ def _apply_inflow(i: int, j: int, k: int, s: float, emission: wp.array3d(dtype=w
             f = ff / fi
             react_in[i, j, k] = wp.clamp(value * f + (1.0 - f) * r, 0.0, value)
 
+FUEL_NOISE_GAIN = wp.constant(1.7)  # measured: v has std ~0.27, p5/p95 ~0.05/0.95, ~3 % clamped at each end
+
+
+@wp.func
+def _fuel_texture(q: wp.vec3, w: float, seed: int, octaves: int, lo: float, hi: float) -> float:
+    """Fuel multiplier in [lo, hi]: fractal sum of Warp's 4D Perlin noise (octave o at
+    frequency 2^o, amplitude 2^-o, divided by sqrt(sum amp^2) so the spread
+    does not shrink with more octaves) at noise-space point q
+    and time w, mapped to 0..1 by 0.5 + gain n, clamped, then linearly to lo..hi."""
+    state = wp.rand_init(seed)
+    n = float(0.0)
+    amp = float(1.0)
+    total = float(0.0)
+    f = float(1.0)
+    for o in range(octaves):
+        n += amp * wp.noise(state, wp.vec4(q[0] * f, q[1] * f, q[2] * f, w * f + float(o) * 17.0))
+        total += amp * amp
+        amp *= 0.5
+        f *= 2.0
+    v = wp.clamp(0.5 + FUEL_NOISE_GAIN * n / wp.sqrt(total), 0.0, 1.0)
+    return lo + (hi - lo) * v
+
+
 # ---- meshes (Blender fluid.cc update_distances / sample_mesh) ---------------
 # Mesh points are in cell units; cell centres sit at index + 0.5. Kernels run
 # over the object's bounding box only, offset by `lo`.
@@ -228,7 +251,11 @@ def _rasterize_mesh_flow_kernel(mesh: wp.uint64, dirs: wp.array(dtype=wp.vec3), 
                                 flow_dens: float, temp: float, surf: float, vol: float, plane_init: int,
                                 fuel_in: wp.array3d(dtype=wp.float32), react_in: wp.array3d(dtype=wp.float32),
                                 fuel: wp.array3d(dtype=wp.float32), react: wp.array3d(dtype=wp.float32),
-                                use_fire: int, fuel_amount: float, emit_fuel: int):
+                                use_fire: int, fuel_amount: float, emit_fuel: int,
+                                noise_oct: int, noise_seed: int, noise_scale: float, noise_off: wp.vec3,
+                                noise_w: float, noise_lo: float, noise_hi: float,
+                                core: float, core_c: wp.vec3, core_h: wp.vec3,
+                                hits: wp.array(dtype=wp.int32)):
     a, b, c = wp.tid()
     i = a + lo[0]
     j = b + lo[1]
@@ -250,8 +277,123 @@ def _rasterize_mesh_flow_kernel(mesh: wp.uint64, dirs: wp.array(dtype=wp.vec3), 
     s = wp.max(vf, s)
     d = wp.clamp(_mesh_distance(mesh, p, dirs, surf, plane_init), -PHI_MAX, PHI_MAX)
     phi[i, j, k] = wp.min(phi[i, j, k], d)
+    fa = fuel_amount
+    if noise_oct > 0 and use_fire != 0:  # fuel texture (CODE-GAS-051)
+        fa = fuel_amount * _fuel_texture(p * noise_scale + noise_off, noise_w, noise_seed, noise_oct,
+                                         noise_lo, noise_hi)
+    t = temp
+    if core > 0.0:  # ignite_core (CODE-ADD-043): heat only an ellipsoid core of the flow's bbox
+        cq = wp.cw_div(p - core_c, core_h * core)
+        if wp.dot(cq, cq) > 1.0:
+            t = 0.0  # ADD_IF_LOWER with 0 leaves the heat alone
+        elif d < 0.0:
+            s = 1.0  # the core emits through its volume even with Volume Emission 0
+    if s > 0.0:
+        hits[0] = 1  # this mesh emits somewhere (CODE-GAS-058)
+    _apply_inflow(i, j, k, s, emission, dens_in, heat_in, dens, heat, flow_dens, t,
+                  fuel_in, react_in, fuel, react, use_fire, fa, emit_fuel)
+
+
+@wp.kernel
+def _emit_one_cell_kernel(cell: wp.vec3i, s: float,
+                          phi: wp.array3d(dtype=wp.float32), emission: wp.array3d(dtype=wp.float32),
+                          dens_in: wp.array3d(dtype=wp.float32), heat_in: wp.array3d(dtype=wp.float32),
+                          dens: wp.array3d(dtype=wp.float32), heat: wp.array3d(dtype=wp.float32),
+                          flow_dens: float, temp: float,
+                          fuel_in: wp.array3d(dtype=wp.float32), react_in: wp.array3d(dtype=wp.float32),
+                          fuel: wp.array3d(dtype=wp.float32), react: wp.array3d(dtype=wp.float32),
+                          use_fire: int, fuel_amount: float, emit_fuel: int):
+    """CODE-GAS-058: a source between cell centres emits from the cell it sits in."""
+    i, j, k = cell[0], cell[1], cell[2]
+    phi[i, j, k] = wp.min(phi[i, j, k], -0.5)
     _apply_inflow(i, j, k, s, emission, dens_in, heat_in, dens, heat, flow_dens, temp,
                   fuel_in, react_in, fuel, react, use_fire, fuel_amount, emit_fuel)
+
+
+@wp.func
+def _sample_liquid_phi(a: wp.array3d(dtype=wp.float32), q: wp.vec3, bg: float) -> float:
+    """Trilinear sample at liquid voxel coordinate q (voxel i centred at i); bg outside the grid."""
+    for ax in range(3):
+        if q[ax] < 0.0 or q[ax] > float(a.shape[ax] - 1):
+            return bg
+    i0 = wp.min(int(q[0]), a.shape[0] - 2)
+    j0 = wp.min(int(q[1]), a.shape[1] - 2)
+    k0 = wp.min(int(q[2]), a.shape[2] - 2)
+    fx = q[0] - float(i0)
+    fy = q[1] - float(j0)
+    fz = q[2] - float(k0)
+    c00 = wp.lerp(a[i0, j0, k0], a[i0 + 1, j0, k0], fx)
+    c10 = wp.lerp(a[i0, j0 + 1, k0], a[i0 + 1, j0 + 1, k0], fx)
+    c01 = wp.lerp(a[i0, j0, k0 + 1], a[i0 + 1, j0, k0 + 1], fx)
+    c11 = wp.lerp(a[i0, j0 + 1, k0 + 1], a[i0 + 1, j0 + 1, k0 + 1], fx)
+    return wp.lerp(wp.lerp(c00, c10, fy), wp.lerp(c01, c11, fy), fz)
+
+
+@wp.func
+def _liquid_phi(pa: wp.array3d(dtype=wp.float32), pb: wp.array3d(dtype=wp.float32), wb: float,
+                x: wp.vec3, l_org: wp.vec3, l_inv: float, bg: float) -> float:
+    """Liquid surface (m, negative inside) at world point x, frames a and b blended by wb."""
+    q = (x - l_org) * l_inv
+    va = _sample_liquid_phi(pa, q, bg)
+    if wb <= 0.0:
+        return va
+    return wp.lerp(va, _sample_liquid_phi(pb, q, bg), wb)
+
+
+WARM_MIN = wp.constant(0.15)  # CODE-SOL-026 warm-up: share of full strength right after lighting
+
+
+@wp.kernel
+def _rasterize_liquid_flow_kernel(pa: wp.array3d(dtype=wp.float32), pb: wp.array3d(dtype=wp.float32),
+                                  wb: float, l_org: wp.vec3, l_inv: float, bg: float,
+                                  mc: wp.vec3, dx: float, band: float, step: float, nstep: int,
+                                  front_c: wp.vec3, front_r: float,
+                                  warm_s: float, warm_v: float, warm_age: float,
+                                  phi: wp.array3d(dtype=wp.float32), emission: wp.array3d(dtype=wp.float32),
+                                  dens_in: wp.array3d(dtype=wp.float32), heat_in: wp.array3d(dtype=wp.float32),
+                                  dens: wp.array3d(dtype=wp.float32), heat: wp.array3d(dtype=wp.float32),
+                                  flow_dens: float, temp: float,
+                                  fuel_in: wp.array3d(dtype=wp.float32), react_in: wp.array3d(dtype=wp.float32),
+                                  fuel: wp.array3d(dtype=wp.float32), react: wp.array3d(dtype=wp.float32),
+                                  use_fire: int, fuel_amount: float, emit_fuel: int,
+                                  noise_oct: int, noise_seed: int, noise_scale: float, noise_off: wp.vec3,
+                                  noise_w: float, noise_lo: float, noise_hi: float):
+    """CODE-SOL-026: emit in air cells that have liquid within `band` metres straight below
+    (a layer of that height on the liquid's top surface, nothing beside its sides), and, with
+    front_r >= 0, lie within front_r of front_c horizontally. warm_s > 0: strength ramps from
+    WARM_MIN to 1 over warm_s seconds after the cell was lit (front travel time at warm_v, or
+    warm_age, the seconds since ignition)."""
+    i, j, k = wp.tid()
+    p = wp.vec3(float(i) + 0.5, float(j) + 0.5, float(k) + 0.5)
+    x = mc + p * dx
+    age = warm_age
+    if front_r >= 0.0:
+        dh = wp.vec3(x[0] - front_c[0], x[1] - front_c[1], 0.0)
+        d = wp.length(dh)
+        if d > front_r:
+            return
+        if warm_v > 0.0:
+            age = wp.min(age, (front_r - d) / warm_v)
+    s = 1.0
+    if warm_s > 0.0:
+        s = WARM_MIN + (1.0 - WARM_MIN) * wp.min(1.0, age / warm_s)
+    if _liquid_phi(pa, pb, wb, x, l_org, l_inv, bg) <= 0.0:
+        return  # inside the liquid
+    hit = int(0)
+    for n in range(1, nstep + 1):
+        h = wp.min(float(n) * step, band)
+        if _liquid_phi(pa, pb, wb, x - wp.vec3(0.0, 0.0, h), l_org, l_inv, bg) < 0.0:
+            hit = 1
+            break
+    if hit == 0:
+        return
+    phi[i, j, k] = wp.min(phi[i, j, k], -0.5)
+    fa = fuel_amount
+    if noise_oct > 0 and use_fire != 0:
+        fa = fuel_amount * _fuel_texture(p * noise_scale + noise_off, noise_w, noise_seed, noise_oct,
+                                         noise_lo, noise_hi)
+    _apply_inflow(i, j, k, s, emission, dens_in, heat_in, dens, heat, flow_dens, temp,
+                  fuel_in, react_in, fuel, react, use_fire, fa, emit_fuel)
 
 
 # update_velocities on a zeroed per-object map: OVERRIDE v, AVERAGED (0 + v)/2,
@@ -421,6 +563,8 @@ class WarpMesh:
         winding, -1 inside out: flipped normals or a mirroring transform)."""
         self.lo = np.floor(p.min(axis=0)).astype(int)
         self.hi = np.ceil(p.max(axis=0)).astype(int)
+        self.core_c = (p.min(axis=0) + p.max(axis=0)) * 0.5  # bbox centre/half size, cells (ignite_core)
+        self.core_h = (p.max(axis=0) - p.min(axis=0)) * 0.5
         self.diag = float(np.linalg.norm(p.max(axis=0) - p.min(axis=0)))
         self.orient = 1.0
         if self.closed:
@@ -635,6 +779,44 @@ def _wall_bcs_kernel(flags: wp.array3d(dtype=wp.int32), vel: wp.array3d(dtype=wp
             v[0] = 0.0
             v[1] = 0.0
     vel[i, j, k] = v
+
+
+@wp.kernel
+def _inflow_feed_kernel(flags: wp.array3d(dtype=wp.int32), vel: wp.array3d(dtype=wp.vec3),
+                        invel: wp.array3d(dtype=wp.vec3)):
+    # CODE-LIQ-028: a face between an OBSTACLE cell and an INFLOW cell carries the inflow
+    # velocity (the pipe feeding the nozzle) instead of 0, so the pressure solve does not
+    # treat an inflow standing on an obstacle as a dead-end and slow its outflow.
+    i, j, k = wp.tid()
+    f = flags[i, j, k]
+    v = vel[i, j, k]
+    changed = int(0)
+    if i > 0:
+        fm = flags[i - 1, j, k]
+        if (f & OBSTACLE) != 0 and (fm & INFLOW) != 0:
+            v[0] = invel[i - 1, j, k][0]
+            changed = 1
+        elif (f & INFLOW) != 0 and (fm & OBSTACLE) != 0:
+            v[0] = invel[i, j, k][0]
+            changed = 1
+    if j > 0:
+        fm = flags[i, j - 1, k]
+        if (f & OBSTACLE) != 0 and (fm & INFLOW) != 0:
+            v[1] = invel[i, j - 1, k][1]
+            changed = 1
+        elif (f & INFLOW) != 0 and (fm & OBSTACLE) != 0:
+            v[1] = invel[i, j, k][1]
+            changed = 1
+    if k > 0:
+        fm = flags[i, j, k - 1]
+        if (f & OBSTACLE) != 0 and (fm & INFLOW) != 0:
+            v[2] = invel[i, j, k - 1][2]
+            changed = 1
+        elif (f & INFLOW) != 0 and (fm & OBSTACLE) != 0:
+            v[2] = invel[i, j, k][2]
+            changed = 1
+    if changed != 0:
+        vel[i, j, k] = v
 
 
 @wp.kernel
@@ -880,7 +1062,7 @@ def _combust_kernel(fuel: wp.array3d(dtype=wp.float32), density: wp.array3d(dtyp
                     heat: wp.array3d(dtype=wp.float32), expansion_div: wp.array3d(dtype=wp.float32),
                     burn: float, ignition: float, max_temp: float, heat_release: float,
                     smoke: float, cool: float, cool_rad: float, inv_max: float,
-                    expansion_rate: float):
+                    expansion_rate: float, smoke_target: float):
     # COMBUSTION model (not Mantaflow): heat cools (implicit Euler, so any dt is
     # stable: linear term plus a radiative one growing as (T/Tmax)^3), then fuel
     # burns only where the gas was above ignition, first order (burn =
@@ -907,10 +1089,41 @@ def _combust_kernel(fuel: wp.array3d(dtype=wp.float32), density: wp.array3d(dtyp
         r = wp.clamp((t0 - 0.75 * ignition) / (0.25 * ignition), 0.0, 1.0)
         if r > 0.0:
             b = u * r * r * (3.0 - 2.0 * r)
+            # Burnt-gas smoke (CODE-GAS-052): soot is carried by the combustion products,
+            # so a burning cell's density moves towards smoke_target by the share of its
+            # fuel burned, however thin the fuel field has been mixed.
+            if smoke_target > 0.0:
+                d = density[i, j, k]
+                if d < smoke_target:
+                    density[i, j, k] = d + (smoke_target - d) * (b / f)
             if t < max_temp:
                 t = wp.min(t + heat_release * b, max_temp)
     heat[i, j, k] = t
     expansion_div[i, j, k] = expansion_rate * b
+
+
+@wp.kernel
+def _flame_spread_kernel(heat: wp.array3d(dtype=wp.float32), fuel: wp.array3d(dtype=wp.float32),
+                         out: wp.array3d(dtype=wp.float32), ignition: float, max_temp: float, a: float):
+    # COMBUSTION Spread (not Mantaflow), after the thermal theory of flame propagation
+    # (Mallard and Le Chatelier): the front advances because burning gas preheats the
+    # unburned mixture next to it to ignition, after which that fuel burns on its own.
+    # A fuel cell with a face neighbour at or above ignition heats towards max_temp by
+    # a = 1 - exp(-k dt), but spread never takes it past ignition: the rest must come from
+    # its own fuel. With k = speed * ln(Tmax / (Tmax - Tign)) a cold cell lights in
+    # 1 / speed seconds, so the front moves one cell per 1 / speed (speed in cells/s).
+    i, j, k = wp.tid()
+    t = heat[i, j, k]
+    out[i, j, k] = t
+    if _border(i, j, k, heat.shape[0], heat.shape[1], heat.shape[2]):
+        return
+    if fuel[i, j, k] <= 1.0e-3 or t >= ignition:
+        return
+    tn = wp.max(wp.max(wp.max(heat[i - 1, j, k], heat[i + 1, j, k]),
+                       wp.max(heat[i, j - 1, k], heat[i, j + 1, k])),
+                wp.max(heat[i, j, k - 1], heat[i, j, k + 1]))
+    if tn >= ignition:
+        out[i, j, k] = wp.min(t + (max_temp - wp.max(t, 0.0)) * a, ignition)
 
 
 @wp.kernel
@@ -969,6 +1182,100 @@ def _lattice_noise(seed: int, p: wp.vec3) -> wp.vec3:
     c = wp.lerp(_lattice_vec(seed, i0, j0, k0 + 1), _lattice_vec(seed, i0 + 1, j0, k0 + 1), fx)
     d = wp.lerp(_lattice_vec(seed, i0, j0 + 1, k0 + 1), _lattice_vec(seed, i0 + 1, j0 + 1, k0 + 1), fx)
     return wp.lerp(wp.lerp(a, b, fy), wp.lerp(c, d, fy), fz)
+
+
+# Domain Turbulence: curl noise (Bridson, Hourihan and Nordenstam, "Curl-Noise for
+# Procedural Fluid Flow", SIGGRAPH 2007). The added velocity is the curl of a vector
+# potential psi = (psi_x, psi_y, psi_z), each component an independent 4D Perlin noise
+# (wp.noise) of position and time. psi_x lives on x-edges (i+.5, j, k), psi_y on
+# y-edges (i, j+.5, k), psi_z on z-edges (i, j, k+.5), and the face velocities are its
+# finite-difference curl, so with uniform smoke the push is exactly divergence-free on
+# the MAC grid (every edge value enters two faces of a cell with opposite signs).
+# Octave o has feature size size/2^o, velocity weight 0.5^o and its own seeds; the
+# weights are normalised by sqrt(sum w^2) so the RMS push stays the same for any octave
+# count. Its time runs 2^(2o/3) faster (small eddies turn over faster, Kolmogorov).
+# The potential's amplitude scales with the feature size so the velocity does not.
+# TURB_GAIN sets the RMS push per component to about 0.585 * amp (a 12-cell size),
+# measured on the kernel this replaced, so existing settings keep their strength.
+TURB_GAIN = wp.constant(1.01)
+TURB_EDGE_RAMP = wp.constant(0.02)  # smoke at which the thin-edge weight reaches its peak
+
+
+@wp.func
+def _turb_weight(s: float, edge: float) -> float:
+    # s = clamp(face smoke, 0, 1). edge 0: s (push grows with smoke); edge 1: thin-edge weight,
+    # rising to 1 by smoke 0.02 and falling linearly to 0 at smoke 1 (CODE-GAS-054).
+    if edge == 0.0:
+        return s
+    return (1.0 - edge) * s + edge * wp.min(s / TURB_EDGE_RAMP, 1.0) * (1.0 - s)
+
+
+@wp.func
+def _turb_psi(seed: wp.uint32, x: float, y: float, z: float, f: float, w: float) -> float:
+    return wp.noise(seed, wp.vec4(x * f, y * f, z * f, w))
+
+
+@wp.kernel
+def _turbulence_kernel(flags: wp.array3d(dtype=wp.int32), dens: wp.array3d(dtype=wp.float32),
+                       vel: wp.array3d(dtype=wp.vec3), amp: float, inv_size: float, t: float,
+                       octaves: int, edge: float):
+    i, j, k = wp.tid()
+    if _border(i, j, k, flags.shape[0], flags.shape[1], flags.shape[2]):
+        return
+    fc = flags[i, j, k]
+    if (fc & FLUID_OR_EMPTY) == 0:
+        return
+    # a face takes the push if both cells are fluid or empty and one is fluid
+    fx = flags[i - 1, j, k]
+    fy = flags[i, j - 1, k]
+    fz = flags[i, j, k - 1]
+    cur_fluid = (fc & FLUID) != 0
+    ok_x = (fx & FLUID_OR_EMPTY) != 0 and (cur_fluid or (fx & FLUID) != 0)
+    ok_y = (fy & FLUID_OR_EMPTY) != 0 and (cur_fluid or (fy & FLUID) != 0)
+    ok_z = (fz & FLUID_OR_EMPTY) != 0 and (cur_fluid or (fz & FLUID) != 0)
+    d = dens[i, j, k]
+    sx = wp.clamp(0.5 * (d + dens[i - 1, j, k]), 0.0, 1.0)
+    sy = wp.clamp(0.5 * (d + dens[i, j - 1, k]), 0.0, 1.0)
+    sz = wp.clamp(0.5 * (d + dens[i, j, k - 1]), 0.0, 1.0)
+    if not ((ok_x and sx > 0.0) or (ok_y and sy > 0.0) or (ok_z and sz > 0.0)):
+        return
+    sx = _turb_weight(sx, edge)
+    sy = _turb_weight(sy, edge)
+    sz = _turb_weight(sz, edge)
+    x = float(i)
+    y = float(j)
+    z = float(k)
+    wsum = float(0.0)
+    u = wp.vec3(0.0)
+    for o in range(octaves):
+        scale = wp.pow(2.0, float(o))
+        f = inv_size * scale
+        wo = wp.pow(0.5, float(o))
+        wsum += wo * wo
+        a = wo / f  # potential amplitude: velocity ~ a * f = wo
+        tw = t * wp.pow(2.0, 2.0 * float(o) / 3.0)
+        s_x = wp.rand_init(7919 * o + 11)
+        s_y = wp.rand_init(7919 * o + 23)
+        s_z = wp.rand_init(7919 * o + 37)
+        # x face at (i, j+.5, k+.5): d(psi_z)/dy - d(psi_y)/dz
+        ux = (_turb_psi(s_z, x, y + 1.0, z + 0.5, f, tw) - _turb_psi(s_z, x, y, z + 0.5, f, tw)) \
+            - (_turb_psi(s_y, x, y + 0.5, z + 1.0, f, tw) - _turb_psi(s_y, x, y + 0.5, z, f, tw))
+        # y face at (i+.5, j, k+.5): d(psi_x)/dz - d(psi_z)/dx
+        uy = (_turb_psi(s_x, x + 0.5, y, z + 1.0, f, tw) - _turb_psi(s_x, x + 0.5, y, z, f, tw)) \
+            - (_turb_psi(s_z, x + 1.0, y, z + 0.5, f, tw) - _turb_psi(s_z, x, y, z + 0.5, f, tw))
+        # z face at (i+.5, j+.5, k): d(psi_y)/dx - d(psi_x)/dy
+        uz = (_turb_psi(s_y, x + 1.0, y + 0.5, z, f, tw) - _turb_psi(s_y, x, y + 0.5, z, f, tw)) \
+            - (_turb_psi(s_x, x + 0.5, y + 1.0, z, f, tw) - _turb_psi(s_x, x + 0.5, y, z, f, tw))
+        u += a * wp.vec3(ux, uy, uz)
+    g = amp * TURB_GAIN / wp.sqrt(wsum)
+    v = vel[i, j, k]
+    if ok_x:
+        v[0] += g * sx * u[0]
+    if ok_y:
+        v[1] += g * sy * u[1]
+    if ok_z:
+        v[2] += g * sz * u[2]
+    vel[i, j, k] = v
 
 
 @wp.kernel
@@ -1318,11 +1625,16 @@ class WarpBackend(GuidingMixin, FlameMixin, MixFracMixin, FractionsMixin, Second
         self._viscosity = None  # ViscositySolver, allocated on first use (~76 B/cell)
         self._viscosity_coupled = None  # High Quality solve, CODE-LIQ-014 (+24 B/cell on first use)
         self._ray_dirs = wp.array(_RAY_DIRS, dtype=wp.vec3, device=self.device)
+        self._flow_hits = wp.zeros(1, dtype=wp.int32, device=self.device)
         self._dummy_vec = wp.zeros((1, 1, 1), dtype=wp.vec3, device=self.device)  # unused kernel args
         self._dummy_f = wp.zeros((1, 1, 1), dtype=wp.float32, device=self.device)
         self._dummy_vec1 = wp.zeros(1, dtype=wp.vec3, device=self.device)
 
     # ---- device and memory -------------------------------------------------
+
+    def thin_film(self, shape, dx: float):
+        from .warp_thin_film import ThinFilmSolver
+        return ThinFilmSolver(shape, dx, self.device)
 
     @property
     def device_name(self) -> str:
@@ -1500,18 +1812,67 @@ class WarpBackend(GuidingMixin, FlameMixin, MixFracMixin, FractionsMixin, Second
     def rasterize_mesh_flow(self, mesh, phi_in, emission_in, density_in, heat_in, density, heat,
                             flow_density, temperature, surface_distance=1.0, volume_density=0.0,
                             plane_init=False, fuel_in=None, react_in=None, fuel=None, react=None,
-                            fuel_amount=0.0, emit_fuel=False):
+                            fuel_amount=0.0, emit_fuel=False, fuel_texture=None, ignite_core=0.0,
+                            check=False):
         box = self._mesh_box(mesh, phi_in.shape)
         if box is None:
-            return
+            return False
+        # at most 2 cells wide: it can sit between the cell centres and mark none (CODE-GAS-058)
+        small = float(mesh.core_h.max()) <= 1.0 and (volume_density > 0.0 or surface_distance > 0.0)
+        check = check or small
+        if check:
+            self._flow_hits.zero_()
         fire = fuel_in is not None
         fg = [fuel_in, react_in, fuel, react] if fire else [self._dummy_f] * 4
         wp.launch(_rasterize_mesh_flow_kernel, dim=box[1],
                   inputs=[mesh.mesh.id, self._ray_dirs, box[0], phi_in, emission_in, density_in,
                           heat_in, density, heat, float(flow_density), float(temperature),
                           float(surface_distance), float(volume_density), int(plane_init),
-                          *fg, int(fire), float(fuel_amount), int(emit_fuel)],
+                          *fg, int(fire), float(fuel_amount), int(emit_fuel),
+                          *self._fuel_texture_args(fuel_texture), float(ignite_core),
+                          wp.vec3(*(float(v) for v in mesh.core_c)),
+                          wp.vec3(*(max(float(v), 1e-6) for v in mesh.core_h)), self._flow_hits],
                   device=self.device)
+        if not check:
+            return None
+        if self._flow_hits.numpy()[0]:
+            return True
+        cell = np.floor(mesh.core_c).astype(int)
+        if not small or np.any(cell < 0) or np.any(cell >= np.array(phi_in.shape)):
+            return False
+        wp.launch(_emit_one_cell_kernel, dim=1,
+                  inputs=[wp.vec3i(*(int(v) for v in cell)), float(volume_density) if volume_density > 0.0 else 1.0,
+                          phi_in, emission_in, density_in, heat_in, density, heat, float(flow_density),
+                          float(temperature), *fg, int(fire), float(fuel_amount), int(emit_fuel)],
+                  device=self.device)
+        return True
+
+    def rasterize_liquid_flow(self, surface, t, min_corner, dx, band, front_c, front_r,
+                              phi_in, emission_in, density_in, heat_in, density, heat,
+                              flow_density, temperature, fuel_in=None, react_in=None, fuel=None, react=None,
+                              fuel_amount=0.0, emit_fuel=False, fuel_texture=None, warmup=None):
+        pa, pb, wb = surface.at(t)
+        warm = [float(v) for v in warmup] if warmup else [0.0, 0.0, 0.0]
+        step = 0.5 * min(float(dx), surface.voxel)
+        nstep = int(min(256, np.ceil(band / step)))
+        fire = fuel_in is not None
+        fg = [fuel_in, react_in, fuel, react] if fire else [self._dummy_f] * 4
+        wp.launch(_rasterize_liquid_flow_kernel, dim=phi_in.shape,
+                  inputs=[pa, pb, float(wb), wp.vec3(*(float(v) for v in surface.origin)),
+                          1.0 / surface.voxel, float(surface.background),
+                          wp.vec3(*(float(v) for v in min_corner)), float(dx), float(band), step, nstep,
+                          wp.vec3(*(float(v) for v in front_c)), float(front_r), *warm,
+                          phi_in, emission_in, density_in, heat_in, density, heat,
+                          float(flow_density), float(temperature), *fg, int(fire), float(fuel_amount),
+                          int(emit_fuel), *self._fuel_texture_args(fuel_texture)],
+                  device=self.device)
+
+    @staticmethod
+    def _fuel_texture_args(t):
+        if t is None:
+            return [0, 0, 0.0, wp.vec3(0.0, 0.0, 0.0), 0.0, 1.0, 1.0]
+        return [int(t["octaves"]), int(t["seed"]), float(t["scale"]), wp.vec3(*(float(v) for v in t["offset"])),
+                float(t["w"]), float(t["low"]), float(t["high"])]
 
     def rasterize_mesh_obstacle(self, mesh, phi_obs, surface_thickness=0.0, plane_init=False,
                                 obvel=None, num_obs=None, guide_mode=None, vel_multi=1.0):
@@ -1685,13 +2046,29 @@ class WarpBackend(GuidingMixin, FlameMixin, MixFracMixin, FractionsMixin, Second
         wp.launch(_update_flame_kernel, dim=react.shape, inputs=[react, flame], device=self.device)
 
     def combust(self, fuel, density, heat, expansion_div, burning_rate, ignition_temp, max_temp,
-                heat_release, flame_smoke, cooling, cooling_radiative, expansion, dt, dt_seconds):
+                heat_release, flame_smoke, cooling, cooling_radiative, expansion, dt, dt_seconds,
+                smoke_density=0.0):
         wp.launch(_combust_kernel, dim=fuel.shape,
                   inputs=[fuel, density, heat, expansion_div, float(-np.expm1(-burning_rate * dt)),
                           float(ignition_temp), float(max_temp), float(heat_release),
                           float(0.05 * flame_smoke), float(cooling * dt_seconds),
                           float(cooling_radiative * dt_seconds), float(1.0 / max_temp),
-                          float(expansion / dt)], device=self.device)
+                          float(expansion / dt), float(smoke_density)], device=self.device)
+
+    def flame_spread(self, fuel, heat, tmp, ignition_temp, max_temp, speed_cells, dt_seconds):
+        # Rate k so a cold cell next to a lit one reaches ignition in 1/speed_cells s.
+        rate = speed_cells * np.log(max_temp / (max_temp - ignition_temp))
+        wp.launch(_flame_spread_kernel, dim=fuel.shape,
+                  inputs=[heat, fuel, tmp, float(ignition_temp), float(max_temp), float(-np.expm1(-rate * dt_seconds))],
+                  device=self.device)
+        wp.copy(heat, tmp)
+
+    def turbulence(self, flags, vel, density, strength, size_cells, phase, octaves, edge=0.0):
+        if not strength or octaves < 1:
+            return
+        wp.launch(_turbulence_kernel, dim=vel.shape,
+                  inputs=[flags, density, vel, float(strength), float(1.0 / max(size_cells, 1e-6)),
+                          float(phase), int(octaves), float(edge)], device=self.device)
 
     def fire_forces(self, flags, vel, heat, disturbance, size_cells, phase, ignition_temp,
                     shredding, max_temp, seed=0):
@@ -1751,6 +2128,9 @@ class WarpBackend(GuidingMixin, FlameMixin, MixFracMixin, FractionsMixin, Second
         wp.launch(_wall_bcs_kernel, dim=flags.shape,
                   inputs=[flags, vel, self._dummy_vec if obvel is None else obvel, int(obvel is not None)],
                   device=self.device)
+
+    def set_inflow_feed(self, flags, vel, invel):
+        wp.launch(_inflow_feed_kernel, dim=flags.shape, inputs=[flags, vel, invel], device=self.device)
 
     def solve_pressure(self, flags, vel, pressure, accuracy=1e-3,
                        max_iter_factor=1.5,

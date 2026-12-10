@@ -121,7 +121,7 @@
   "use_guide": false,
   "use_noise": false,
   "use_spray_particles": false,
-  "use_st_flip": true,
+  "use_st_flip": false,
   "use_viscosity": false,
   "viscosity_base": 1.0,
   "viscosity_exponent": 6,

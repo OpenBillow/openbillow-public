@@ -69,6 +69,26 @@ def domain_type_in_scene(scene):
     return "GAS"
 
 
+def is_film(ob) -> bool:
+    """A liquid domain in Thin Film (puddle) mode (CODE-LIQ-032)."""
+    d = ob.openbillow.domain
+    return d.domain_type == "LIQUID" and d.liquid_model == "THIN_FILM"
+
+
+def film_in_scene(scene) -> bool:
+    for o in scene_objects(scene, "DOMAIN"):
+        return is_film(o)
+    return False
+
+
+def film_settings(scene, ob):
+    """FilmSettings of domain `ob` without its sources: enough for the grid, the VRAM estimate
+    and the cell-size guard."""
+    from .openbillow.thin_film import FilmSettings, film_shape
+    kw = export.film_domain_kw(scene, ob.openbillow.domain)
+    return FilmSettings(**kw, shape=film_shape(domain_size(ob), kw["dx"]))
+
+
 def scene_fields(scene):
     """Objects with a force field the solver handles."""
     return [o for o in scene.objects if o.field is not None and o.field.type != "NONE"
@@ -117,12 +137,33 @@ def estimate_args(scene, ob, exact=False):
                 "diffusion": d.use_diffusion, "fractions": d.use_fractions, "guiding": d.use_guide,
                 "snd_multiple": d.sndparticle_sampling == "MULTIPLE" and d.quality != "CLASSIC",
                 "aniso_mesh": d.mesh_generator == "ANISOTROPIC",
-                "wall_contact": d.mesh_wall_contact and d.mesh_generator != "UNION"}
+                "wall_contact": d.mesh_wall_contact, "colour": d.use_liquid_colour,
+                # walls_outside (CODE-LIQ-027): one wall layer (two with fractions) per closed side
+                "wall_pad": tuple((2 if d.use_fractions else 1) * (getattr(d, f"use_collision_border_{lo}")
+                                                                 + getattr(d, f"use_collision_border_{hi}"))
+                                  for lo, hi in (("left", "right"), ("front", "back"), ("bottom", "top")))}
     return {**kw, "fire": any(o.openbillow.flow.flow_type != "SMOKE" for o in flows),
             "noise_upres": d.noise_upres if d.use_noise else 0, "dimensions": 2 if d.use_2d else 3,
             "guiding": d.use_guide, "combustion": d.fire_model in ("COMBUSTION", "FLAME_FRONT", "DIFFUSION"),
             "flame_front": d.fire_model == "FLAME_FRONT", "mixture_fraction": d.fire_model == "DIFFUSION",
-            "gas_viscosity": d.fire_model in ("FLAME_FRONT", "DIFFUSION") and d.use_air_viscosity, "high_quality": d.quality == "HIGH"}
+            "gas_viscosity": d.fire_model in ("FLAME_FRONT", "DIFFUSION") and d.use_air_viscosity, "high_quality": d.quality == "HIGH",
+            "liquid_source_bytes": _liquid_source_bytes(flows),
+            "ink": (d.ink_sampling, d.ink_upres,
+                    1 + max([f.openbillow.flow.ink_colour_id for f in flows] + [0])) if d.use_ink else None}
+
+
+def _liquid_source_bytes(flows):
+    """CODE-SOL-026: device memory for the liquid surfaces fire flows burn on."""
+    from .openbillow.liquid_source import bytes_on_device
+    total = 0
+    for o in flows:
+        f = o.openbillow.flow
+        if f.liquid_source is not None and f.flow_type != "SMOKE":
+            try:
+                total += bytes_on_device(bake_folder(f.liquid_source))
+            except Exception:  # noqa: BLE001  unsaved file etc.: the estimate goes without it
+                pass
+    return total
 
 
 def guide_children(scene, ob):
@@ -301,7 +342,7 @@ def _liquid_mesh(ob, vo):
         mo = bpy.data.objects.new(ob.name + "_Liquid", bpy.data.meshes.new(ob.name + "_Liquid"))
         for c in ob.users_collection or [bpy.context.scene.collection]:
             c.objects.link(mo)
-        mo.data.materials.append(ob.openbillow.domain.material or _liquid_material())
+        mo.data.materials.append(ob.openbillow.domain.material or _liquid_material(d.use_liquid_colour))
     if new or vo.hide_viewport:  # hide_viewport: files from 0.5.0 and older
         vo.hide_viewport = False
         vo.hide_render = True
@@ -318,16 +359,115 @@ def _liquid_mesh(ob, vo):
         mod.object = vo
     mod.threshold = d.liquid_threshold
     mod.adaptivity = d.liquid_adaptivity
+    # Volume to Mesh outputs flat faces; shade them smooth so facets do not show through glass
+    # and in close-ups (CODE-ADD-041). Kept right after the mesher, also on files baked before.
+    sm = mo.modifiers.get("OpenBillow Smooth")
+    if sm is None:
+        sm = mo.modifiers.new("OpenBillow Smooth", "NODES")
+    if sm.type == "NODES" and sm.node_group is None:
+        sm.node_group = _smooth_group()
+    i, j = mo.modifiers.find("OpenBillow Liquid"), mo.modifiers.find("OpenBillow Smooth")
+    if j != i + 1:
+        mo.modifiers.move(j, i + 1 if j > i else i)
+    _liquid_colour(mo, vo, d)
 
 
-def _liquid_material():
-    m = bpy.data.materials.get("OpenBillow Liquid")
+def _liquid_colour(mo, vo, d):
+    """CODE-LIQ-030: with Liquid Color, an `OpenBillow Color` modifier samples the bake's `color`
+    grid onto the mesh as the point attribute Col, and a generated material shows it. Without
+    it the modifier is removed. A generated material is swapped for the other one; the user's
+    own material is left alone."""
+    mod = mo.modifiers.get("OpenBillow Color")
+    if not d.use_liquid_colour:
+        if mod is not None:
+            mo.modifiers.remove(mod)
+    else:
+        if mod is None:
+            mod = mo.modifiers.new("OpenBillow Color", "NODES")
+        if mod.type == "NODES":
+            if mod.node_group is None:
+                mod.node_group = _colour_group(mo.name)
+            # The Volume is set on the Object Info node (one group per mesh): Blender 5 has no
+            # ID-property access to modifier inputs.
+            info = mod.node_group.nodes.get("OpenBillow Volume")
+            if info is not None and info.inputs["Object"].default_value != vo:
+                info.inputs["Object"].default_value = vo
+    if d.material is None and mo.data.materials and mo.data.materials[0] is not None \
+            and mo.data.materials[0].name in ("OpenBillow Liquid", "OpenBillow Liquid Color"):
+        want = _liquid_material(d.use_liquid_colour)
+        if mo.data.materials[0] != want:
+            mo.data.materials[0] = want
+
+
+def _colour_group(mesh_name):
+    """Geometry -> Geometry with point attribute Col: the `color` grid of the Volume object
+    (node `OpenBillow Volume`, in this object's space) sampled at each vertex."""
+    name = "OpenBillow Liquid Color " + mesh_name
+    g = bpy.data.node_groups.get(name)
+    if g and g.bl_idname == "GeometryNodeTree" and g.nodes.get("OpenBillow Volume"):
+        return g
+    g = bpy.data.node_groups.new(name, "GeometryNodeTree")
+    g.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    g.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    n = g.nodes
+    gi, go = n.new("NodeGroupInput"), n.new("NodeGroupOutput")
+    info = n.new("GeometryNodeObjectInfo")
+    info.name = "OpenBillow Volume"
+    info.transform_space = "RELATIVE"
+    grid = n.new("GeometryNodeGetNamedGrid")
+    grid.data_type = "VECTOR"
+    grid.inputs["Name"].default_value = "color"
+    smp = n.new("GeometryNodeSampleGrid")
+    smp.data_type = "VECTOR"
+    store = n.new("GeometryNodeStoreNamedAttribute")
+    store.data_type = "FLOAT_COLOR"
+    store.domain = "POINT"
+    store.inputs["Name"].default_value = "Col"
+    for node, x, y in ((gi, -800, 0), (info, -600, -200), (grid, -400, -200), (smp, -200, -200),
+                       (store, 0, 0), (go, 250, 0)):
+        node.location = (x, y)
+    g.links.new(info.outputs["Geometry"], grid.inputs["Volume"])
+    g.links.new(grid.outputs["Grid"], smp.inputs["Grid"])
+    g.links.new(gi.outputs[0], store.inputs["Geometry"])
+    g.links.new(smp.outputs["Value"], store.inputs["Value"])
+    g.links.new(store.outputs["Geometry"], go.inputs[0])
+    return g
+
+
+def _smooth_group():
+    g = bpy.data.node_groups.get("OpenBillow Smooth")
+    if g and g.bl_idname == "GeometryNodeTree":
+        return g
+    g = bpy.data.node_groups.new("OpenBillow Smooth", "GeometryNodeTree")
+    g.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    g.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    gi = g.nodes.new("NodeGroupInput")
+    go = g.nodes.new("NodeGroupOutput")
+    ss = g.nodes.new("GeometryNodeSetShadeSmooth")
+    gi.location, ss.location, go.location = (-250, 0), (0, 0), (250, 0)
+    g.links.new(gi.outputs[0], ss.inputs["Geometry"])
+    g.links.new(ss.outputs["Geometry"], go.inputs[0])
+    return g
+
+
+def _liquid_material(colour=False):
+    """Clear water-like glass, or with colour (CODE-LIQ-030) an opaque glossy liquid (milk,
+    paint) whose Base Color is the mesh's Col attribute."""
+    name = "OpenBillow Liquid Color" if colour else "OpenBillow Liquid"
+    m = bpy.data.materials.get(name)
     if m:
         return m
-    m = bpy.data.materials.new("OpenBillow Liquid")
+    m = bpy.data.materials.new(name)
     m.use_nodes = True
     n = m.node_tree.nodes.get("Principled BSDF")
-    if n:  # clear water-like glass
+    if n and colour:
+        attr = m.node_tree.nodes.new("ShaderNodeAttribute")
+        attr.attribute_name = "Col"
+        attr.location = (n.location.x - 250, n.location.y)
+        m.node_tree.links.new(attr.outputs["Color"], n.inputs["Base Color"])
+        n.inputs["Roughness"].default_value = 0.1
+        n.inputs["IOR"].default_value = 1.33
+    elif n:  # clear water-like glass
         n.inputs["Base Color"].default_value = (0.8, 0.9, 1.0, 1.0)
         n.inputs["Roughness"].default_value = 0.0
         n.inputs["Transmission Weight"].default_value = 1.0
@@ -419,6 +559,7 @@ def _material(name, smoke, flame, kelvin=False, scale=1.0, force=False):
             nt.links.new(bb.outputs["Color"], pv.inputs["Emission Color"])
             mr = nt.nodes.new("ShaderNodeMapRange")
             mr.location = (-400, -450)
+            mr.name = "Flame glow range"  # From Min: where gas starts to glow (Render Look, CODE-ADD-032)
             mr.inputs["From Min"].default_value, mr.inputs["From Max"].default_value = 900.0, 1800.0
             nt.links.new(tk, mr.inputs["Value"])
             nt.links.new(strength(math("POWER", mr.outputs["Result"], 3.0, -200, -450), 20.0, 0, -450),
@@ -449,17 +590,26 @@ def _look_args(ob):
     d = ob.openbillow.domain
     candle = d.fire_model == "DIFFUSION" and d.diffusion_look == "CANDLE"
     if not candle:
-        return {"candle": False, "wick_z": 0.0}
+        from .export import _fuel_look
+        return {"candle": False, "wick_z": 0.0, "fuel": _fuel_look(d)}
     # The highest Candle Wick tip in the scene (CODE-ADD-034), else the domain's bottom face.
-    tips = [o.matrix_world.translation.z + o.openbillow.flow.wick_length
+    tips = [(o.matrix_world.translation.z + o.openbillow.flow.wick_length, o.matrix_world.translation.x,
+             o.matrix_world.translation.y)
             for o in scene_objects(bpy.context.scene, "FLOW") if o.openbillow.flow.use_wick]
-    return {"candle": True, "wick_z": max(tips) if tips else ob.matrix_world.translation.z - ob.dimensions.z / 2}
+    if tips:
+        z, x, y = max(tips)
+        return {"candle": True, "wick_z": z, "wick_xy": (x, y)}
+    return {"candle": True, "wick_z": ob.matrix_world.translation.z - ob.dimensions.z / 2,
+            "wick_xy": tuple(ob.matrix_world.translation.xy)}
 
 
-def _candle_material(scale=1.0, wick_z=0.0, force=False):
-    """Candle look for a DIFFUSION bake (reads `temperature` and `fuel`): light only from soot (fuel present,
-    hot, above the wick tip), a thin blue sheet below it; hot clear products stay dark. Same nodes as
-    research/candle_flicker/candle_render.py (Andre's choice 2026-11-16: soot 35, blue 25, ramp 0..6 mm)."""
+def _candle_material(scale=1.0, wick_z=0.0, force=False, wick_xy=(0.0, 0.0)):
+    """Candle look for a DIFFUSION bake (reads `temperature`, `fuel` and `soot`): light only from the solver's
+    soot grid above the wick tip, a thin blue sheet below it; hot clear products stay dark. Andre's choice
+    2026-12-09 (research/candle_flicker/candle_render_v3.py SOOTGRID=1 SRAMP=2,4 STOP=12,22,0.5,5): a steep
+    soot ramp 2-4 for crisp sides, blending to a softer 0.5-5 from 12 to 22 mm above the tip (fuzzier top).
+    The soot glow fades out from 1700 to 1300 K (2026-12-10, CODE-ADD-045).
+    Bakes before schema 46 have no `soot` and give only the blue base."""
     name = "OpenBillow Candle" + (" x%g" % scale if scale != 1.0 else "")
     m = bpy.data.materials.get(name)
     if m and not force:
@@ -501,28 +651,44 @@ def _candle_material(scale=1.0, wick_z=0.0, force=False):
     wz = nt.nodes.new("ShaderNodeValue")
     wz.label = wz.name = "Wick tip height"
     wz.outputs[0].default_value = wick_z
+    wxy = []
+    for axis, v in zip("XY", wick_xy):  # the blue base is capped to a radius around the wick axis
+        n = nt.nodes.new("ShaderNodeValue")
+        n.label = n.name = "Wick " + axis
+        n.outputs[0].default_value = v
+        wxy.append(n.outputs[0])
     T, F = at("temperature"), at("fuel")
     sep = nt.nodes.new("ShaderNodeSeparateXYZ")
     nt.links.new(nt.nodes.new("ShaderNodeNewGeometry").outputs["Position"], sep.inputs[0])
     h = op("SUBTRACT", sep.outputs["Z"], wz.outputs[0])  # height above the wick tip
-    up = ramp(h, 0.0, 0.006)  # 0 at the wick tip, 1 from 6 mm above
-    rich = op("MULTIPLY", ramp(F, 0.0, 0.01), op("SUBTRACT", 1.0, ramp(F, 0.08, 0.2)))
-    soot = op("MULTIPLY", op("MULTIPLY", rich, ramp(T, 1300.0, 2100.0)), up)
-    cr = nt.nodes.new("ShaderNodeValToRGB")  # orange, amber, pale yellow over 1300..2300 K
+    up = ramp(h, -0.003, 0.006)  # 0 from 3 mm below the wick tip, 1 from 6 mm above
+    S = at("soot")
+    top = ramp(h, 0.012, 0.022)  # 0 below 12 mm above the wick tip, 1 from 22 mm
+    soot = op("ADD", op("MULTIPLY", ramp(S, 2.0, 4.0), op("SUBTRACT", 1.0, top)),
+              op("MULTIPLY", ramp(S, 0.5, 5.0), top))
+    # cooled soot does not glow: without this the thin stream above the tip (750-1300 K) showed as a lit thread
+    soot = op("MULTIPLY", op("MULTIPLY", soot, up), ramp(T, 1300.0, 1700.0))
+    cr = nt.nodes.new("ShaderNodeValToRGB")  # orange, amber, pale yellow over 1300..3100 K (the grid peaks near 2300 K, so it stays orange)
     e = cr.color_ramp.elements
     e[0].position, e[0].color = 0.0, (1.0, 0.25, 0.03, 1)
     e[1].position, e[1].color = 1.0, (1.0, 0.92, 0.65, 1)
-    e.new(0.45).color = (1.0, 0.62, 0.18, 1)
-    nt.links.new(ramp(T, 1300.0, 2300.0), cr.inputs["Fac"])
+    e.new(0.45).color = (1.0, 0.5, 0.08, 1)
+    nt.links.new(ramp(T, 1300.0, 3100.0), cr.inputs["Fac"])
     em = nt.nodes.new("ShaderNodeEmission")
     nt.links.new(cr.outputs["Color"], em.inputs["Color"])
-    ss = op("MULTIPLY", op("MULTIPLY", soot, 35.0, "Soot strength"), sc.outputs[0])
+    ss = op("MULTIPLY", op("MULTIPLY", soot, 30.0, "Soot strength"), sc.outputs[0])
     nt.links.new(ss, em.inputs["Strength"])
-    blue = op("MULTIPLY", op("MULTIPLY", ramp(T, 1200.0, 1800.0), op("SUBTRACT", 1.0, ramp(F, 0.02, 0.08))),
+    blue = op("MULTIPLY", op("MULTIPLY", ramp(T, 1300.0, 1750.0), op("SUBTRACT", 1.0, ramp(F, 0.02, 0.08))),
               op("SUBTRACT", 1.0, up))
+    # The blue base is a cup round the wick, narrower than the flame and tapering upwards, fading out at the wax.
+    dx = op("SUBTRACT", sep.outputs["X"], wxy[0])
+    dy = op("SUBTRACT", sep.outputs["Y"], wxy[1])
+    r = op("POWER", op("ADD", op("MULTIPLY", dx, dx), op("MULTIPLY", dy, dy)), 0.5)
+    rr = op("ADD", r, op("MULTIPLY", h, 0.2))
+    blue = op("MULTIPLY", blue, op("MULTIPLY", op("SUBTRACT", 1.0, ramp(rr, 0.0022, 0.0042)), ramp(h, -0.0028, -0.0014)))
     eb = nt.nodes.new("ShaderNodeEmission")
     eb.inputs["Color"].default_value = (0.1, 0.25, 1.0, 1.0)
-    nt.links.new(op("MULTIPLY", op("MULTIPLY", blue, 25.0, "Blue strength"), sc.outputs[0]), eb.inputs["Strength"])
+    nt.links.new(op("MULTIPLY", op("MULTIPLY", blue, 90.0, "Blue strength"), sc.outputs[0]), eb.inputs["Strength"])
     add = nt.nodes.new("ShaderNodeAddShader")
     nt.links.new(em.outputs[0], add.inputs[0])
     nt.links.new(eb.outputs[0], add.inputs[1])
@@ -530,11 +696,15 @@ def _candle_material(scale=1.0, wick_z=0.0, force=False):
     return m
 
 
-def _volume_material(combustion=False, scale=1.0, force=False, candle=False, wick_z=0.0):
+def _volume_material(combustion=False, scale=1.0, force=False, candle=False, wick_z=0.0, fuel=None,
+                     wick_xy=(0.0, 0.0)):
     """Smoke + flame; also creates the separate Smoke and Flame materials to pick from.
     `combustion` reads the Kelvin `temperature` grid instead of `flame`; `candle` the candle look."""
     if candle:
-        return _candle_material(scale, wick_z, force)
+        return _candle_material(scale, wick_z, force, wick_xy)
+    if fuel:
+        from . import flame_looks
+        return flame_looks.build(fuel, scale, force)
     if combustion:
         _material("OpenBillow Combustion Flame", False, True, kelvin=True, scale=scale, force=force)
         return _material("OpenBillow Combustion Fire", True, True, kelvin=True, scale=scale, force=force)
@@ -777,6 +947,8 @@ class _BakeBase(_DomainOp):
         ds = dom.openbillow.domain
         liquid = ds.domain_type == "LIQUID"
         flows, obstacles = scene_objects(sc, "FLOW"), scene_objects(sc, "OBSTACLE")
+        if is_film(dom):
+            return self._film(context, sc, dom, ds, flows)
         est = estimate_args(sc, dom, exact=True)
         try:
             folder = bake_folder(dom)
@@ -802,6 +974,42 @@ class _BakeBase(_DomainOp):
                     dkw, f0, f1, ds.samples_per_frame, liquid, scene_fields(sc),
                     export.weights_kw(ds.effector_weights),
                     [(o, export.guide_kw(o.openbillow.guide)) for o in guides])
+            _launch(dom, folder, self.resume)
+        except export.ExportError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        except OSError as e:
+            self.report({"ERROR"}, f"Cannot start the bake: {e}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+    def _film(self, context, sc, dom, ds, flows):
+        """Thin Film (puddle) bake: the floor grid, the cell-size guard and its own VRAM estimate."""
+        from .openbillow import estimate
+        from .openbillow.thin_film import cell_size_check
+        try:
+            folder = bake_folder(dom)
+            if err := _lock_error(folder):
+                raise export.ExportError(err)
+            s = film_settings(sc, dom)
+            level, msg = cell_size_check(s)
+            if level == "error":
+                raise export.ExportError(msg)
+            limit = prefs().limit_mb()
+            total = estimate.film_total_mb(s.shape)
+            if prefs().device_mode == "GPU" and limit is not None and total > limit:
+                raise export.ExportError(f"Estimated {total:.0f} MB exceeds the {limit:.0f} MB limit; "
+                                         "use a larger Floor Cell Size or a smaller domain")
+            if not flows:
+                raise export.ExportError("No Flow objects in the scene")
+            f0, f1 = frame_range(sc, ds)
+            with _results_unevaluated(dom):
+                export.export_bake(folder, sc, dom, [(o, export.film_flow_kw(o.openbillow.flow)) for o in flows],
+                                   [], export.film_domain_kw(sc, ds), f0, f1, ds.samples_per_frame,
+                                   liquid=True, film=True)
+            if level == "warn":
+                self.report({"WARNING"}, msg)
             _launch(dom, folder, self.resume)
         except export.ExportError as e:
             self.report({"ERROR"}, str(e))

@@ -365,6 +365,37 @@ def _drift_kernel(flags: wp.array3d(dtype=wp.int32), sig: wp.array3d(dtype=wp.fl
     wp.atomic_add(out, 1, wp.float64(g))
 
 
+# Luminous soot of the DIFFUSION flame (2026-12-09, research/candle_flicker/soot_proto.py): formed where fuel
+# is hot, carried by the flow without diffusion (soot Sc ~ 1000), burnt off where there is oxygen, so the
+# visible flame outlives the stoichiometric tip as real soot does (Hamins 42 mm visible vs Roper 29 mm).
+# Rates per second; formation saturates at Y_F = SOOT_YSAT. Units are arbitrary (the material ramps 2-4).
+SOOT_FORM = 1000.0
+SOOT_OXID = 1000.0
+SOOT_YSAT = 0.02
+
+
+@wp.func
+def _smooth(v: float, lo: float, hi: float):
+    t = wp.clamp((v - lo) / (hi - lo), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+@wp.kernel
+def _soot_kernel(flags: wp.array3d(dtype=wp.int32), yf: wp.array3d(dtype=wp.float32),
+                 yp: wp.array3d(dtype=wp.float32), soot: wp.array3d(dtype=wp.float32),
+                 amb: float, dt_per_y: float, s_air: float, kf: float, kox: float, ysat: float, dt_s: float):
+    """soot <- soot exp(-kox Y_O2/0.233 ss(T, 1300, 1700) dt) + kf min(Y_F/ysat, 1) ss(T, 1300, 1600) dt."""
+    i, j, k = wp.tid()
+    if (flags[i, j, k] & OBSTACLE) != 0:
+        return
+    f = yf[i, j, k]
+    b = yp[i, j, k] / (1.0 + s_air)
+    t = amb + dt_per_y * b
+    o2 = wp.clamp(1.0 - (f + b) * (1.0 + s_air), 0.0, 1.0)
+    s = soot[i, j, k] * wp.exp(-kox * o2 * _smooth(t, 1300.0, 1700.0) * dt_s)
+    soot[i, j, k] = s + kf * wp.min(f / ysat, 1.0) * _smooth(t, 1300.0, 1600.0) * dt_s
+
+
 class MixtureFraction:
     """Buffers and launches of the mixture-fraction model on one grid. The caller owns the
     solver grids (flags, MAC vel, Y_F, Y_P, heat, smoke, target divergence, source rate) and
@@ -535,3 +566,9 @@ class MixFracMixin:
 
     def mixfrac_transport(self, mf, flags, vel, fuel, products, heat, dt_seconds):
         return mf.transport(flags, vel, fuel, products, heat, dt_seconds)
+
+    def mixfrac_soot(self, mf, flags, fuel, products, soot, dt_seconds):
+        f = mf.fuel
+        wp.launch(_soot_kernel, dim=mf.shape, inputs=[flags, fuel, products, soot, mf.amb, f.dt_per_y, f.s_air,
+                                                      SOOT_FORM, SOOT_OXID, SOOT_YSAT, float(dt_seconds)],
+                  device=self.device)

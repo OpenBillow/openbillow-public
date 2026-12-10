@@ -3,7 +3,7 @@
 import bpy
 from bpy.types import Panel
 
-from . import bakeexit, export, ops, presets
+from . import bakeexit, export, live_preview, ops, presets
 from .flavor import STORE
 from .props import prefs
 
@@ -121,6 +121,9 @@ class OPENBILLOW_PT_domain(_Panel):
         presets.draw_dropdown(lay, d)
         col = lay.column()
         col.prop(d, "domain_type")
+        if ops.is_film(ob):
+            self._film(col, context, ob, d)
+            return
         col.prop(d, "resolution_max")
         if d.domain_type == "GAS":
             col.prop(d, "use_2d", text="2D (X-Z plane)")
@@ -147,6 +150,34 @@ class OPENBILLOW_PT_domain(_Panel):
             r.alert = plan == "none"
             r.label(text=text, icon=icon)
         self._disk(col, context, ob, d, size, est)
+        col.prop(d, "use_scene_range")
+        if not d.use_scene_range:
+            col.prop(d, "frame_start")
+            col.prop(d, "frame_end")
+        col.prop(d, "cache_dir")
+        col.prop(d, "refresh_vdb")
+        self._status(col, ob)
+
+    def _film(self, col, context, ob, d):
+        """Thin Film (puddle): the floor grid instead of the 3D resolution (CODE-LIQ-032)."""
+        from .openbillow import estimate
+        col.prop(d, "film_cell_size")
+        s = ops.film_settings(context.scene, ob)
+        mb = estimate.film_total_mb(s.shape)
+        limit = prefs().limit_mb()
+        row = col.row()
+        row.alert = prefs().device_mode == "GPU" and limit is not None and mb > limit
+        row.label(text=f"Floor {s.shape[0]}×{s.shape[1]}  ≈ {mb:.0f} MB "
+                       + ("RAM" if prefs().device_mode == "CPU" else "VRAM"))
+        from .openbillow.thin_film import cell_size_check
+        level, msg = cell_size_check(s)
+        if level != "ok":
+            r = col.row()
+            r.alert = level == "error"
+            r.label(text=msg, icon="ERROR" if level == "error" else "INFO")
+        f0, f1 = ops.frame_range(context.scene, d)
+        typ, ceil = estimate.film_disk_bytes(s.shape, max(1, f1 - f0 + 1), s.band)
+        col.label(text=f"Disk ≈ {_gb(typ)} (up to {_gb(ceil)})")
         col.prop(d, "use_scene_range")
         if not d.use_scene_range:
             col.prop(d, "frame_start")
@@ -186,6 +217,13 @@ class OPENBILLOW_PT_domain(_Panel):
         row.operator("openbillow.resume")
         row.operator("openbillow.cancel")
         row.operator("openbillow.free")
+        row = col.row(align=True)
+        row.operator("openbillow.live_preview", depress=live_preview.active(), icon="PLAY")
+        if live_preview.active():
+            row.operator("openbillow.live_preview_reload", icon="FILE_REFRESH")
+        col.prop(ob.openbillow.domain, "preview_resolution")
+        if live_preview.active():
+            col.label(text=live_preview.status())
         last = None if running else ops.last_result(folder)
         if last and bakeexit.failed(last["exit"]) and (
                 st is None or st.get("pid") != last["pid"] or st.get("state") == "running"):
@@ -224,10 +262,31 @@ class OPENBILLOW_PT_domain_physics(_Panel):
         lay = self.layout
         lay.use_property_split = True
         col = lay.column()
+        if ops.is_film(context.object):
+            col.prop(d, "time_scale")
+            col.prop(d, "samples_per_frame")
+            if not context.scene.use_gravity:
+                col.prop(d, "gravity")
+            col.prop(d.effector_weights, "gravity", text="Gravity weight")
+            return
         col.prop(d, "quality")
-        for p in ("time_scale", "cfl_condition", "timesteps_min", "timesteps_max") + (
+        for p in ("time_scale", "cfl_condition", "timesteps_min", "timesteps_max", "real_units") + (
                 () if liquid else ("alpha", "beta", "vorticity")) + ("samples_per_frame",):
             col.prop(d, p)
+        if not liquid:
+            col = lay.column(heading="Turbulence")
+            col.prop(d, "turbulence")
+            sub = col.column()
+            sub.active = d.turbulence > 0.0
+            for p in ("turbulence_size", "turbulence_speed", "turbulence_octaves", "turbulence_edge"):
+                sub.prop(d, p)
+            col = lay.column(heading="Ink")
+            col.prop(d, "use_ink", text="")
+            sub = col.column()
+            sub.active = d.use_ink
+            for p in ("ink_sampling", "ink_upres", "ink_viscosity", "ink_irregularity", "ink_irregularity_size"):
+                sub.prop(d, p)
+            col = lay.column()
         if not context.scene.use_gravity:
             col.prop(d, "gravity")
         col.prop(d.effector_weights, "gravity", text="Gravity weight")
@@ -278,6 +337,19 @@ class OPENBILLOW_PT_domain_liquid(_Panel):
         lay = self.layout
         lay.use_property_split = True
         col = lay.column()
+        col.prop(d, "liquid_model")
+        if ops.is_film(ob):
+            for p in ("film_liquid", "film_density", "film_viscosity", "film_surface_tension",
+                      "film_contact_angle", "film_roughness"):
+                col.prop(d, p)
+            sub = col.column()
+            sub.active = d.film_roughness > 0.0
+            sub.prop(d, "film_roughness_scale")
+            sub.prop(d, "film_seed")
+            col.prop(d, "film_evaporation")
+            col.prop(d, "liquid_threshold")
+            col.prop(d, "liquid_adaptivity")
+            return
         col.prop(d, "use_apic", text="Method")
         col.prop(d, "use_st_flip")
         if d.use_st_flip:
@@ -285,7 +357,7 @@ class OPENBILLOW_PT_domain_liquid(_Panel):
         if d.use_apic == "FLIP":
             col.prop(d, "flip_ratio")
         for p in ("particle_number", "particle_minimum", "particle_maximum", "particle_radius",
-                  "particle_band_width", "particle_randomness", "use_delete_in_obstacle",
+                  "particle_band_width", "particle_randomness", "particle_relax", "use_delete_in_obstacle",
                   "output_particles", "flip_wall_fix", "robust_collisions", "liquid_threshold", "liquid_adaptivity"):
             col.prop(d, p)
         if d.robust_collisions:
@@ -300,11 +372,14 @@ class OPENBILLOW_PT_domain_liquid(_Panel):
         col = lay.column()
         col.prop(d, "use_viscosity")
         if d.use_viscosity:
-            col.prop(d, "viscosity_value")
+            col.prop(d, "viscosity_kinematic" if d.real_units else "viscosity_value")
         col.prop(d, "use_diffusion")
         if d.use_diffusion:
             col.prop(d, "viscosity_base")
             col.prop(d, "viscosity_exponent")
+            if d.use_viscosity and (d.real_units or d.viscosity_value > 0.001):
+                col.label(text=("Viscosity" if d.real_units else "Strength")
+                          + " also applies; lower it to let Base/Exponent show", icon='INFO')
         if d.use_viscosity or d.use_diffusion:
             col.prop(d, "viscosity_first")
         row = col.row()
@@ -317,6 +392,10 @@ class OPENBILLOW_PT_domain_liquid(_Panel):
                                                   r.fps / r.fps_base, d.time_scale, d.timesteps_max)
             if n:
                 col.label(text=f"Needs about {n} substeps per frame: much slower bake", icon="INFO")
+        col = lay.column()  # CODE-LIQ-030
+        col.prop(d, "use_liquid_colour")
+        if d.use_liquid_colour:
+            col.prop(d, "liquid_colour_diffusion")
         col = lay.column(heading="Mesh")
         for p in ("mesh_generator", "mesh_scale", "mesh_particle_radius"):
             col.prop(d, p)
@@ -327,8 +406,7 @@ class OPENBILLOW_PT_domain_liquid(_Panel):
             for p in ("mesh_concave_upper", "mesh_concave_lower"):
                 col.prop(d, p)
         col.prop(d, "mesh_smoothen_final")
-        if d.mesh_generator != "UNION":
-            col.prop(d, "mesh_wall_contact")
+        col.prop(d, "mesh_wall_contact")
 
 
 class OPENBILLOW_PT_domain_secondary(_Panel):
@@ -336,6 +414,10 @@ class OPENBILLOW_PT_domain_secondary(_Panel):
     bl_parent_id = "OPENBILLOW_PT_domain_liquid"
     role = "DOMAIN"
     bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and not ops.is_film(context.object)
 
     def draw(self, context):
         d = context.object.openbillow.domain
@@ -380,12 +462,16 @@ class OPENBILLOW_PT_domain_fire(_GasPanel):
         col.prop(d, "fire_model")
         for p in ("burning_rate", "flame_smoke", "flame_vorticity", "flame_ignition", "flame_max_temp"):
             col.prop(d, p)
+        if d.fire_model in ("COMBUSTION", "FLAME_FRONT", "DIFFUSION"):
+            col.prop(d, "fuel_look")
+            if d.fuel_look != "NONE":
+                col.prop(d, "reaction_shell")
         if d.fire_model == "COMBUSTION":
             box = lay.box()
             box.label(text="Combustion")
             col = box.column()
-            for p in ("heat_release", "cooling", "cooling_radiative", "expansion",
-                      "flame_kelvin", "ambient_kelvin"):
+            for p in ("heat_release", "cooling", "cooling_radiative", "expansion", "flame_spread",
+                      "flame_smoke_density", "flame_kelvin", "ambient_kelvin"):
                 col.prop(d, p)
             col = box.column(heading="Disturbance")
             for p in ("disturbance", "disturbance_size", "disturbance_rate", "shredding"):
@@ -416,9 +502,15 @@ LOOK_NODES = (("Smoke shader", "Color", "Smoke Colour"),
               ("Flame colour temperature", 1, "Flame Colour (temperature x)"),
               ("Flame temperature range", "To Min", "Flame Min Temperature (K)"),
               ("Flame temperature range", "To Max", "Flame Max Temperature (K)"),
+              ("Flame glow range", "From Min", "Glow Start Temperature (K)"),
               ("Wick tip height", None, "Wick Tip Height (world Z, m)"),
               ("Soot strength", 1, "Soot Brightness"),
-              ("Blue strength", 1, "Blue Base Brightness"))
+              ("Blue strength", 1, "Blue Base Brightness"),
+              ("Chemiluminescence", None, "Blue Glow"),
+              ("Rich colour", None, "Blue to Cyan (fuel-rich)"),
+              ("Soot yield", None, "Soot Yield"),
+              ("Soot glow", None, "Soot Glow"),
+              ("Smoke darkness", None, "Smoke Darkness"))
 
 
 class OPENBILLOW_PT_domain_look(_GasPanel):
@@ -523,8 +615,22 @@ class OPENBILLOW_PT_flow(_Panel):
         f = context.object.openbillow.flow
         lay = self.layout
         lay.use_property_split = True
+        if ops.film_in_scene(context.scene):
+            lay.prop(f, "behavior")
+            if f.behavior == "OUTFLOW":
+                lay.label(text="Thin Film takes Liquid and Inflow only", icon="ERROR")
+            if f.behavior == "INFLOW":
+                lay.prop(f, "film_rate", text="Rate (L/s)")
+                lay.prop(f, "use_emit_range")
+                if f.use_emit_range:
+                    col = lay.column(align=True)
+                    col.prop(f, "emit_start")
+                    col.prop(f, "emit_end")
+            return
         if ops.domain_type_in_scene(context.scene) == "LIQUID":
             lay.prop(f, "behavior")
+            if f.behavior != "OUTFLOW":
+                lay.prop(f, "liquid_colour")
             lay.prop(f, "liquid_surface_distance")
             lay.prop(f, "use_plane_init")
             lay.prop(f, "use_initial_velocity")
@@ -541,8 +647,21 @@ class OPENBILLOW_PT_flow(_Panel):
                     col.prop(f, "emit_end")
             return
         lay.prop(f, "flow_type")
+        if f.flow_type == "SMOKE":
+            lay.prop(f, "ink_colour_id")  # CODE-GAS-056
         if f.flow_type != "SMOKE":
             lay.prop(f, "fuel_amount")
+            lay.prop(f, "fuel_noise")  # CODE-GAS-051
+            if f.fuel_noise:
+                col = lay.column(align=True)
+                for p in ("fuel_noise_size", "fuel_noise_detail", "fuel_noise_min", "fuel_noise_max", "fuel_noise_speed"):
+                    col.prop(f, p)
+            lay.prop(f, "ignite_core")  # CODE-ADD-043
+            lay.prop(f, "liquid_source")  # CODE-SOL-026
+            if f.liquid_source:
+                col = lay.column(align=True)
+                for p in ("liquid_band", "ignite_frame", "ignite_radius", "ignite_speed", "ignite_warmup"):
+                    col.prop(f, p)
         for p in ("density", "temperature", "surface_distance", "volume_density", "use_plane_init"):
             lay.prop(f, p)
         if f.flow_type != "SMOKE":  # CODE-ADD-034

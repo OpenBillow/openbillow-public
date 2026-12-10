@@ -27,7 +27,7 @@ from . import estimate as _estimate
 from .forcefields import EffectorWeights, ForceField
 from .meshes import cube, uv_sphere
 from .guiding import make_guiding
-from .solver import (FrameStats, Units, _FrameStepper, GuideSettings, MeshGuide, MeshObstacle,
+from .solver import (DT_DEFAULT, FrameStats, Units, _FrameStepper, GuideSettings, MeshGuide, MeshObstacle,
                      force_scale, rasterize_moving_obstacles, keyed, MeshObject, SimulationDiverged,
                      update_forces)
 
@@ -46,6 +46,7 @@ class LiquidFlow(MeshObject):
     velocity_coord: Vec3 = (0.0, 0.0, 0.0)  # Blender "Initial X/Y/Z", m/s
     emit_start: int = 0                 # INFLOW only, as MeshFlow (not in Blender: there
     emit_end: int = 0                   # one keyframes "Use Flow"); emit_end 0: always
+    colour: Vec3 = (1.0, 1.0, 1.0)      # CODE-LIQ-030: linear RGB of its liquid (LiquidSettings.use_colour)
 
 
 def BoxLiquid(center: Vec3, size: Vec3, center_end: Vec3 | None = None,
@@ -69,8 +70,8 @@ def SphereLiquid(center: Vec3, radius: float, center_end: Vec3 | None = None,
     return LiquidFlow(verts, tris, m, frames, **flow)
 
 
-# Mesh generators that honour mesh_wall_contact (Andre, 2026-11-11: Final and High Quality).
-WALL_CONTACT_GENERATORS = ("IMPROVED", "ANISOTROPIC")
+# Mesh generators that honour mesh_wall_contact (Andre: 2026-11-11 Final and High Quality, 2026-12-05 Union).
+WALL_CONTACT_GENERATORS = ("IMPROVED", "ANISOTROPIC", "UNION")
 
 
 @dataclass
@@ -111,6 +112,11 @@ class LiquidSettings(GuideSettings):
     particle_radius: float = 1.0
     particle_band_width: float = 3.0
     particle_randomness: float = 0.1
+    # CODE-LIQ-025: particle position correction, iterations per substep (0 = off,
+    # Classic). Pushes particles apart from neighbours closer than relax_radius cells.
+    particle_relax: int = 1
+    particle_relax_radius: float = 0.5
+    particle_relax_strength: float = 0.5
     delete_in_obstacle: bool = False
     # Fractions (Advanced panel): second-order obstacle boundaries. Face fractions from phiObs
     # weight the pressure solve, walls are 2 cells thick, and particles are kept
@@ -135,9 +141,31 @@ class LiquidSettings(GuideSettings):
     # = fraction of the volume error removed per frame.
     volume_correction: bool = True
     volume_correction_rate: float = 0.5
+    # CODE-LIQ-026: hold the volume of the meshed surface, not of phi = 0. phi is the union of
+    # particle spheres (0.87 cells), which reaches past the surface the mesher builds by a
+    # margin times the surface area; held at the target, it squeezed the water in a splash by
+    # a third. True: the gap between the two, measured at each frame end, is subtracted.
+    volume_correction_mesh: bool = True
+    # CODE-LIQ-027: the wall cells sit outside the domain box, so the liquid fills the box. Off
+    # (Blender): the one-cell wall layer (two with fractions) is inside the box, and liquid
+    # placed against a closed side loses that layer (6 % of a dam column at 64^3). Closed sides
+    # only; the grid is one wall layer larger there, same cell size.
+    walls_outside: bool = True
+    # CODE-LIQ-026: a flow's initial velocity also goes into the grid (setInitialVelocity), not
+    # only into its new particles. Off (Blender): cells deeper than the combine band keep the
+    # grid velocity, zero at the start, so a thrown block's core lags its shell by about a third.
+    initial_velocity_grid: bool = True
+    # CODE-LIQ-028: faces between an obstacle and an inflow with initial velocity carry that
+    # velocity (a feed pipe). Off (Blender): a nozzle standing on an obstacle is a dead end to
+    # the pressure solve, and a 4 m/s fountain jet left it at under 2 m/s.
+    inflow_feed: bool = True
     # Viscosity panel: implicit solve before the pressure, `viscosity_value` (Strength) used as is.
     use_viscosity: bool = False
     viscosity_value: float = 0.05
+    # CODE-SOL-024: `viscosity_value` is a kinematic viscosity in m^2/s, so a scene keeps its
+    # look at any size. Off (Blender): Strength in domain units, and a bigger scene of the same
+    # Strength is relatively thicker.
+    real_units: bool = False
     # Quality HIGH only (Classic always uses Blender's solve): COUPLED converges, MANTAFLOW is
     # Blender's solve, whose result is set by its iteration cap (CODE-LIQ-014). Not in the add-on.
     viscosity_solver: str = "COUPLED"
@@ -152,6 +180,12 @@ class LiquidSettings(GuideSettings):
     # (its pressure solve gets no phi). Caps the substep at the capillary time step.
     surface_tension: float = 0.0
     output_particles: bool = False    # also write particles_####.ply per frame (2.7-6x the VDB; nothing loads them)
+    # CODE-LIQ-030: liquid colour. Each particle carries its flow's colour (LiquidFlow.colour), so
+    # flows of different colour swirl together; the VDB gets a `color` grid. Below the particles'
+    # narrow band a grid (col_grid) carries it, advected like the velocity. colour_diffusion
+    # (per second): how fast neighbouring colours blend; 0 keeps the swirls sharp.
+    use_colour: bool = False
+    colour_diffusion: float = 0.0
     # Surface written as the VDB `phi` (Blender's liquid mesh step, DNA defaults): "IMPROVED"
     # (Final: averaged particle level set, concavity fix, smoothing) or "UNION" (Fast), on a
     # grid `mesh_scale` times finer than the simulation. "ANISOTROPIC" (not in Blender):
@@ -238,7 +272,14 @@ class LiquidSettings(GuideSettings):
                 "aniso_mesh": self.mesh_generator == "ANISOTROPIC",
                 "wall_contact": self.mesh_wall_contact and self.mesh_generator in WALL_CONTACT_GENERATORS,
                 "initial_velocity": any(f.use_initial_velocity and f.behavior != "OUTFLOW" for f in self.flows),
-                "flow_levelsets": self._flow_levelsets()}
+                "flow_levelsets": self._flow_levelsets(), "colour": self.use_colour,
+                "wall_pad": tuple(lo + hi for lo, hi in self.wall_pad())}
+
+    def wall_pad(self) -> list:
+        """(low, high) extra cells per axis: the wall layer outside the box on closed sides (walls_outside)."""
+        wl = 2 if self.use_fractions else 1
+        return [(wl * (self.walls_outside and c not in self.outflow),
+                 wl * (self.walls_outside and c.upper() not in self.outflow)) for c in "xyz"]
 
     def _flow_levelsets(self) -> int:
         """Extra level-set grids _init_flows allocates: static inflow, static outflow, moving outflow."""
@@ -276,6 +317,11 @@ class LiquidSolver(_FrameStepper):
         # The secondary-particle counts int(... * dt) depend on the rounded frame length.
         u = Units.from_settings(s, round_frame_length=True)
         self.domain_size, self.dx, self.shape, self.frame_length = u.domain_size, u.dx, u.shape, u.frame_length
+        # Wall layers outside the box on closed sides (walls_outside): pad (low, high) cells per axis.
+        pad = s.wall_pad()
+        self.box_shape = self.shape
+        self.shape = tuple(n + lo + hi for n, (lo, hi) in zip(self.shape, pad))
+        self.min_corner = tuple(m - lo * self.dx for m, (lo, _) in zip(s.min_corner, pad))
         sh = self.shape
         self.gravity, self.vel_scale = u.gravity, u.vel_scale
         self.dt_min, self.dt_max = u.dt_min, u.dt_max
@@ -297,13 +343,21 @@ class LiquidSolver(_FrameStepper):
         self.phi_obs = b.scalar_grid(sh, PHI_MAX)
         self.vel_parts = b.mac_grid(sh)     # particle velocities, combined into the narrow band
         self.map_weights = b.vector_grid(sh)
-        self.parts = b.particles(1 << 16, apic=s.use_apic, toff=s.st_flip)
+        self.parts = b.particles(1 << 16, apic=s.use_apic, toff=s.st_flip, col=s.use_colour)
+        # Colour of the flow nearest each cell (phi_in's owner), and a per-flow level set to find it.
+        self.col_in = b.vector_grid(sh) if s.use_colour else None
+        self.phi_flow = b.scalar_grid(sh, PHI_MAX) if s.use_colour else None
+        self.col_s_in = None
+        # Colour below the particle band: colour times weight, and the weight (1 where known), both
+        # advected, so cells of unknown colour (0) weigh nothing instead of darkening their neighbours.
+        self.col_grid = b.vector_grid(sh) if s.use_colour else None
+        self.col_weight = b.scalar_grid(sh) if s.use_colour else None
         self._st_step = 0
         self.mesh_scale = max(1, int(s.mesh_scale))
         self.phi_mesh = self.phi_mesh_parts = None   # allocated by surface()
 
         self.world_to_cell = np.diag([1.0 / self.dx] * 3 + [1.0])
-        self.world_to_cell[:3, 3] = -np.asarray(s.min_corner, float) / self.dx
+        self.world_to_cell[:3, 3] = -np.asarray(self.min_corner, float) / self.dx
         # Fractions: walls one cell thicker; the fractions follow phi_obs, so they are
         # recomputed only when it changes (moving obstacles) and after a resume.
         self.boundary_width = 1 if s.use_fractions else 0
@@ -320,6 +374,8 @@ class LiquidSolver(_FrameStepper):
         self.time_per_frame = 0.0
         self.lock_dt = False
         self.volume_target = 0.0  # cells; initial liquid + inflow - outflow so far
+        self.volume_bias = 0.0    # cells; phi volume - meshed volume at the last frame end
+        self._surface_frame = None  # _surface_key() phi_mesh was built for
         self.guiding = None
         if s.use_guide:
             self.guiding = make_guiding(b, sh, s, self.world_to_cell, self.frame_length, frame_start)
@@ -403,9 +459,39 @@ class LiquidSolver(_FrameStepper):
     def _particle_band(self) -> float:
         return -1.0 if self._st_full else self.s.particle_band_width
 
+    def _seeding_geometry(self) -> bool:
+        """GEOMETRY flows are sampled in the first frame (Blender). With initial_velocity_grid
+        only in its first substep: once the first frame has several substeps, re-sampling the
+        start shape in each one refilled a thrown block behind itself (+43 % at -4 m/s)."""
+        if self.frame >= self.frame_start:
+            return False
+        return self.time_per_frame == 0.0 or not self.s.initial_velocity_grid
+
+    def _seed_speed(self) -> float:
+        """CODE-LIQ-026 (initial_velocity_grid): the fastest initial velocity (grid units) of the
+        flows seeded this substep, so the step that brings a thrown block in obeys the CFL too.
+        Without it the first frame ran as one step (the grid was still at rest) that moved the
+        block 6.7 cells at -4 m/s, past the 4-cell velocity extrapolation, and the backtrace left
+        the block's top at zero velocity."""
+        if self.invel is None or not self.s.initial_velocity_grid:
+            return 0.0
+        t = self.frame + self.time_per_frame / self.frame_length  # about the scene time
+        first = self._seeding_geometry()
+        v = 0.0
+        for f, _ in (self._geometry if first else []) + self._inflows:
+            if not f.use_initial_velocity:
+                continue
+            if f.behavior == "INFLOW" and f.emit_end and not (f.emit_start - 1 < t <= f.emit_end + 1):
+                continue
+            c = f.vec("velocity_coord", t)
+            # velocity_normal is in grid units already (Blender), velocity_coord in m/s
+            v = max(v, math.sqrt(sum(x * x for x in c)) * self.vel_scale + abs(f.value("velocity_normal", t)))
+        return v
+
     def _adapt_timestep(self, max_vel: float) -> None:
         """ST-FLIP: the rest of the frame in equal steps at the target CFL (paper Algorithm 1,
         lines 6-7), so dt changes gradually. Classic: Mantaflow's rule."""
+        max_vel = max(max_vel, self._seed_speed())
         if not self.s.st_flip:
             return super()._adapt_timestep(max_vel)
         if not math.isfinite(max_vel):
@@ -449,8 +535,10 @@ class LiquidSolver(_FrameStepper):
                                              f.plane_init)
         if static_in:
             self.phi_s_in = b.scalar_grid(sh, PHI_MAX)
+            if self.s.use_colour:
+                self.col_s_in = b.vector_grid(sh)
             for f, m in static_in:
-                b.rasterize_mesh_liquid_flow(m, self.phi_s_in, f.surface_distance, f.plane_init)
+                self._rasterize_into(self.phi_s_in, self.col_s_in, f, m)
         if self._outflows:
             self.phi_out = b.scalar_grid(sh, PHI_MAX)
         elif self.phi_out_static is not None:
@@ -516,6 +604,8 @@ class LiquidSolver(_FrameStepper):
             self.b.set_wall_bcs(self.flags, self.vel, None, self.fractions, self.phi_obs)
         else:
             self.b.set_wall_bcs(self.flags, self.vel, self.obvel)
+        if self.invel is not None and self.s.inflow_feed:
+            self.b.set_inflow_feed(self.flags, self.vel, self.invel)
 
     @property
     def num_particles(self) -> int:
@@ -533,8 +623,27 @@ class LiquidSolver(_FrameStepper):
             parts = self.b.unjitter_particles(parts, self.flags, self.vel)
         pos, vel, flag = self.b.get_particles(parts)
         live = (flag & ParticleFlags.DELETE) == 0
-        p = pos[live] * np.float32(self.dx) + np.asarray(self.s.min_corner, np.float32)
+        p = pos[live] * np.float32(self.dx) + np.asarray(self.min_corner, np.float32)
         return p.astype(np.float32), (vel[live] / np.float32(self.vel_scale)).astype(np.float32)
+
+    def particle_colours(self) -> np.ndarray | None:
+        """Colours (n, 3) of the live particles, in the order of particles_world, or None."""
+        if not self.s.use_colour:
+            return None
+        _, _, flag = self.b.get_particles(self.parts)
+        return self.b.get_particle_colour(self.parts)[(flag & ParticleFlags.DELETE) == 0]
+
+    COLOUR_DILATE = 3  # cells the output colour reaches past the liquid: the mesh surface lies within
+    COLOUR_DILATE_STEP = 2  # per substep, so the grid's advection near the surface draws on colour
+
+    def colour_grid(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """(colour (nx, ny, nz, 3) linear RGB, known mask (nx, ny, nz) bool) on the simulation
+        grid, or None without colour (CODE-LIQ-030)."""
+        if not self.s.use_colour:
+            return None
+        col, mask, _ = self.b.particle_colour_grid(self.parts, self.shape, self.COLOUR_DILATE,
+                                                   (self.col_grid, self.col_weight), self.phi)
+        return self.b.to_numpy(col), self.b.to_numpy(mask) > 0.0
 
     def secondary_world(self) -> dict:
         """Live secondary particles by type name ('spray', 'foam', 'bubble') as (pos in world
@@ -543,7 +652,7 @@ class LiquidSolver(_FrameStepper):
         live = (flag & ParticleFlags.DELETE) == 0
         # positions are in cells of the particle grid, `snd_scale` times finer than the simulation
         sc = np.float32(self.dx / self.snd_scale)
-        lo = np.asarray(self.s.min_corner, np.float32)
+        lo = np.asarray(self.min_corner, np.float32)
         out = {}
         for name, bit, on in (("spray", ParticleFlags.SPRAY, self.s.use_spray_particles),
                               ("foam", ParticleFlags.FOAM, self.s.use_foam_particles),
@@ -555,6 +664,18 @@ class LiquidSolver(_FrameStepper):
         return out
 
     def surface(self) -> np.ndarray:
+        """The level set to mesh as a NumPy array (see _surface_grid), built once per frame."""
+        if self._surface_frame != self._surface_key():
+            self._surface_grid()
+        return self.b.to_numpy(self.phi_mesh)
+
+    def _surface_key(self) -> tuple:
+        s = self.s
+        return (self.frame, s.mesh_generator, s.mesh_scale, s.mesh_particle_radius, s.mesh_smoothen_pos,
+                s.mesh_smoothen_neg, s.mesh_concave_lower, s.mesh_concave_upper, s.mesh_wall_contact,
+                s.mesh_smoothen_final)
+
+    def _surface_grid(self):
         """The level set to mesh (cells of the mesh grid, `mesh_scale` times finer): Blender's
         liquid_step_mesh. phi resampled (values stay in simulation cells, as Blender), + 1,
         joined with the particle level set, extrapolated, outer layer Neumann; the writer sets
@@ -587,7 +708,7 @@ class LiquidSolver(_FrameStepper):
                                          s.mesh_concave_lower, s.mesh_concave_upper,
                                          scale=float(sc))
         else:
-            parts = parts if s.st_flip else self.parts
+            parts = parts if (s.st_flip or wall) else self.parts  # wall: the mirrored set
             index = b.grid_particle_index(parts, phi.shape, scale=float(sc))
             b.union_particle_levelset(parts, index, pp, s.mesh_particle_radius,
                                       scale=float(sc))
@@ -600,7 +721,8 @@ class LiquidSolver(_FrameStepper):
         if wall:
             b.clip_to_obstacle(phi, self.phi_obs, 0.5 / sc)
         b.set_bound_neumann(phi, 0)
-        return b.to_numpy(phi)
+        self._surface_frame = self._surface_key()
+        return phi
 
     # ---- time stepping (as SmokeSolver) ------------------------------------
 
@@ -614,6 +736,11 @@ class LiquidSolver(_FrameStepper):
         self.frame += 1
         if self.snd is not None:
             self._step_secondary()
+        if self.s.volume_correction and self.s.volume_correction_mesh:
+            w = 1 + self.boundary_width
+            self.volume_bias = (self.b.levelset_volume(self.phi, self.flags, w)
+                                - self.b.levelset_volume(self._surface_grid(), self.flags, w,
+                                                         self.mesh_scale))
         self.b.synchronize()
         return LiquidFrameStats(self.frame, len(dts), dts, iters, time.perf_counter() - t0,
                                 guide_iters=pd_iters, particles=self.b.particle_count(self.parts),
@@ -632,12 +759,15 @@ class LiquidSolver(_FrameStepper):
         st = {"vel": b.to_numpy(self.vel), "phi": b.to_numpy(self.phi), "ppos": pos,
               "pvel": vel, "pflag": flag, "frame": self.frame, "dt": self.dt,
               "time_per_frame": self.time_per_frame, "lock_dt": self.lock_dt,
-              "volume_target": self.volume_target}
+              "volume_target": self.volume_target, "volume_bias": self.volume_bias}
         aff = b.get_particle_affine(self.parts)
         if aff is not None:
             st["paffine"] = aff
         if self.s.st_flip:
             st["ptoff"], st["st_step"] = b.get_particle_toff(self.parts), self._st_step
+        if self.s.use_colour:
+            st["pcol"], st["col_grid"] = b.get_particle_colour(self.parts), b.to_numpy(self.col_grid)
+            st["col_weight"] = b.to_numpy(self.col_weight)
         if self.snd is not None:
             st["snd_pos"], st["snd_vel"], st["snd_flag"] = b.get_particles(self.snd)
             st["snd_life"] = b.get_particle_life(self.snd)
@@ -651,10 +781,14 @@ class LiquidSolver(_FrameStepper):
             b.from_numpy(getattr(self, k), np.asarray(st[k], np.float32))
         n = len(st["ppos"])
         if n > b.particle_capacity(self.parts):
-            self.parts = b.particles(int(n * 1.5), apic=self.s.use_apic, toff=self.s.st_flip)
+            self.parts = b.particles(int(n * 1.5), apic=self.s.use_apic, toff=self.s.st_flip,
+                                     col=self.s.use_colour)
         b.set_particles(self.parts, st["ppos"], st["pvel"], st["pflag"], st.get("paffine"),
-                        toff=st.get("ptoff"))
+                        toff=st.get("ptoff"), col=st.get("pcol"))
         self._st_step = int(st.get("st_step", 0))
+        if self.col_grid is not None and "col_grid" in st:
+            b.from_numpy(self.col_grid, np.asarray(st["col_grid"], np.float32))
+            b.from_numpy(self.col_weight, np.asarray(st["col_weight"], np.float32))
         if self.snd is not None and "snd_pos" in st:
             n = len(st["snd_pos"])
             if n > b.particle_capacity(self.snd):
@@ -666,6 +800,8 @@ class LiquidSolver(_FrameStepper):
         self.time_per_frame = float(st["time_per_frame"])
         self.lock_dt = bool(st["lock_dt"])
         self.volume_target = float(st.get("volume_target", 0.0))
+        self.volume_bias = float(st.get("volume_bias", 0.0))
+        self._surface_frame = None
         # Previous positions of moving meshes at the end of the saved frame,
         # so their velocities continue as in an unbroken bake (see SmokeSolver).
         if self.frame >= self.frame_start:
@@ -684,16 +820,16 @@ class LiquidSolver(_FrameStepper):
         b.fill(self.phi_in, PHI_MAX)
         if self.invel is not None:
             b.fill(self.invel, (0.0, 0.0, 0.0))
-        first = self.frame < self.frame_start
+        first = self._seeding_geometry()
         for f, m in (self._geometry if first else []) + self._inflows:
             if f.behavior == "INFLOW" and f.emit_end and not (f.emit_start - 1 < t <= f.emit_end):
                 continue
             if f.animated:
                 b.set_mesh_transform(m, self.world_to_cell @ f.matrix_at(t), dt)
             iv = self.invel if f.use_initial_velocity else None
-            b.rasterize_mesh_liquid_flow(m, self.phi_in, f.surface_distance, f.plane_init, iv,
-                                         f.value("velocity_normal", t), f.value("velocity_factor", t),
-                                         tuple(v * self.vel_scale for v in f.vec("velocity_coord", t)))
+            self._rasterize_into(self.phi_in, self.col_in, f, m, iv, f.value("velocity_normal", t),
+                                 f.value("velocity_factor", t),
+                                 tuple(v * self.vel_scale for v in f.vec("velocity_coord", t)))
         if self._outflows:
             if self.phi_out_static is not None:
                 b.copy(self.phi_out, self.phi_out_static)
@@ -702,6 +838,18 @@ class LiquidSolver(_FrameStepper):
             for f, m in self._outflows:
                 b.set_mesh_transform(m, self.world_to_cell @ f.matrix_at(t), dt)
                 b.rasterize_mesh_liquid_flow(m, self.phi_out, f.surface_distance, f.plane_init)
+
+    def _rasterize_into(self, phi, col, f, m, *vel) -> None:
+        """Rasterise flow f (mesh m) into phi; with colour, through phi_flow so the cells it
+        is nearest to take its colour in col (CODE-LIQ-030)."""
+        b = self.b
+        if col is None:
+            b.rasterize_mesh_liquid_flow(m, phi, f.surface_distance, f.plane_init, *vel)
+            return
+        b.fill(self.phi_flow, PHI_MAX)
+        b.rasterize_mesh_liquid_flow(m, self.phi_flow, f.surface_distance, f.plane_init, *vel)
+        b.take_flow_colour(self.phi_flow, phi, col, f.colour)
+        b.join(phi, self.phi_flow)
 
     def _rasterize_moving_obstacles(self, t: float, dt: float) -> None:
         """Blender `update_obstacles` + the obstacle block of liquid_adaptive_step:
@@ -738,6 +886,8 @@ class LiquidSolver(_FrameStepper):
         if self._moving:
             self._rasterize_moving_obstacles(t, dt)
         if self.phi_s_in is not None:
+            if self.col_in is not None:
+                b.take_flow_colour(self.phi_s_in, self.phi_in, self.col_in, self.col_s_in)
             b.join(self.phi_in, self.phi_s_in)
         b.extrapolate_ls_simple(self.phi_in, distance=6, inside=True)
         b.extrapolate_ls_simple(self.phi_in, distance=3)
@@ -762,8 +912,11 @@ class LiquidSolver(_FrameStepper):
         if self.invel is not None:
             b.extrapolate_vec3_simple(self.invel, self.phi_in, distance=6, inside=True)
         b.sample_levelset_with_particles(self.phi_in, flags, parts, s.particle_number,
-                                         s.particle_randomness, vel_source=self.invel)
+                                         s.particle_randomness, vel_source=self.invel,
+                                         colour_source=self.col_in)
         b.update_flags_from_levelset(flags, phi)
+        if self.invel is not None and s.initial_velocity_grid:
+            b.set_initial_velocity(flags, vel, self.invel)
         if inflow:
             self.volume_target += b.source_outflux(flags, self.phi_in, vel, self.invel) * dt
 
@@ -778,6 +931,11 @@ class LiquidSolver(_FrameStepper):
                                   skip_new=2 if s.st_birth_jitter else 1)
         else:
             b.advect_particles(parts, flags, vel, dt, delete_in_obstacle=s.delete_in_obstacle)
+        if s.use_colour:  # the interior colour moves with the same velocity as the particles
+            # semi-Lagrangian: one set of interpolation weights for both, so colour / weight is
+            # a convex mix of known colours
+            b.advect(flags, vel, self.col_grid, dt, order=1)
+            b.advect(flags, vel, self.col_weight, dt, order=1)
         if fr is not None and self.phi_obs_in is not None and s.fractions_distance > 0:
             b.push_out_of_obstacles(parts, self.phi_obs_in, thresh=s.fractions_distance)
         if s.robust_collisions:
@@ -790,6 +948,9 @@ class LiquidSolver(_FrameStepper):
         b.advect(flags, vel, phi, dt, order=1)
         b.advect_velocity(flags, vel, dt, order=2)
 
+        for _ in range(s.particle_relax):
+            b.relax_particles(parts, b.grid_particle_index(parts, self.shape), flags, phi,
+                              radius=s.particle_relax_radius, strength=s.particle_relax_strength)
         index = b.grid_particle_index(parts, self.shape)
         b.union_particle_levelset(parts, index, self.phi_parts, s.particle_radius)
         b.add_const(phi, 1.0)
@@ -805,9 +966,10 @@ class LiquidSolver(_FrameStepper):
         b.update_flags_from_levelset(flags, phi)
         div = 0.0
         if vc:
-            vol = b.levelset_volume(phi, flags, 1 + self.boundary_width)
+            raw = b.levelset_volume(phi, flags, 1 + self.boundary_width)
             if sinks:
-                self.volume_target += vol
+                self.volume_target += raw
+            vol = raw - self.volume_bias  # the meshed volume (CODE-LIQ-026)
             if self.volume_target > 1.0:
                 # Uniform divergence c in FLUID cells changes the volume by c*dt per unit
                 # volume; remove `rate` of the relative error per frame, at most 20%.
@@ -837,15 +999,20 @@ class LiquidSolver(_FrameStepper):
         self._wall_bcs()
         if s.use_diffusion:  # alpha = kinematic viscosity * dt * res^2, domain size in metres
             kin = s.viscosity_base * 10.0 ** -s.viscosity_exponent / self.domain_size ** 2
+            if s.real_units:  # Blender treats solver time as seconds (2.5x); real: per solver time
+                kin /= DT_DEFAULT * 25.0
             self._wall_bcs()
             b.solve_diffusion(flags, vel, kin * dt * float(max(self.shape)) ** 2)
             self._wall_bcs()
         if s.use_viscosity:  # Mantaflow units: dx = 1 / maxres
+            visc = s.viscosity_value
+            if s.real_units:  # m^2/s -> domain lengths^2 per solver time (DT_DEFAULT*25 per second)
+                visc = visc / (DT_DEFAULT * 25.0 * self.domain_size ** 2)
             if s.viscosity_solver == "COUPLED" and s.quality == "HIGH":  # CODE-LIQ-014
-                self._visc_stats.append(b.apply_viscosity_coupled(flags, phi, vel, s.viscosity_value, dt,
+                self._visc_stats.append(b.apply_viscosity_coupled(flags, phi, vel, visc, dt,
                                                                   1.0 / max(self.shape)))
             else:
-                self._visc_stats.append(b.apply_viscosity(flags, phi, vel, s.viscosity_value, dt,
+                self._visc_stats.append(b.apply_viscosity(flags, phi, vel, visc, dt,
                                                           1.0 / max(self.shape)))
             self._wall_bcs()
         if s.viscosity_first:
@@ -856,7 +1023,7 @@ class LiquidSolver(_FrameStepper):
         if self.guiding:  # PD_fluid_guiding: phi (ghost fluid), no obvel
             gst = self.guiding.solve(flags, vel, self.pressure, accuracy=s.cg_accuracy,
                                      zero_pressure_fixing=self.domain_closed, divergence=div,
-                                     fractions=fr, phi=phi, parallel_coarsening=s.quality == "HIGH")
+                                     fractions=fr, phi=phi, parallel_coarsening=True)
             it, pd = gst.pressure_iterations, gst.iterations
         else:
             it = b.solve_pressure(flags, vel, self.pressure, accuracy=s.cg_accuracy,
@@ -864,15 +1031,27 @@ class LiquidSolver(_FrameStepper):
                                   fractions=fr, obvel=self.obvel if fr is not None else None,
                                   phi=phi if s.quality == "HIGH" else None,
                                   surface_tension=self.surface_tension * dt,
-                                  parallel_coarsening=s.quality == "HIGH").iterations
+                                  parallel_coarsening=True).iterations  # every substep rebuilds (CODE-LIQ-024)
         b.extrapolate_mac_simple(flags, vel, distance=self._vel_extrap, into_obs=into_obs)
         self._wall_bcs()
         if fr is None:
             b.extrapolate_mac_simple(flags, vel)
 
+        cgrid = None
+        if s.use_colour:  # particles where they are, the advected grid below the band
+            cgrid = b.particle_colour_grid(parts, self.shape, self.COLOUR_DILATE_STEP,
+                                           (self.col_grid, self.col_weight), phi)
+            b.copy(self.col_weight, cgrid[1])  # 1 known, 0 not; col_grid is then premultiplied
+            if s.colour_diffusion > 0.0:  # per second of scene time
+                a = 1.0 - math.exp(-s.colour_diffusion * dt / self.frame_length / s.fps)
+                b.blur_colour_grid(cgrid, self.col_grid, a)
+                b.diffuse_particle_colour(parts, (self.col_grid, cgrid[1]), a)
+            else:
+                b.copy(self.col_grid, cgrid[0])
         b.adjust_number(parts, vel, flags, s.particle_min, s.particle_max, phi,
                         radius_factor=s.particle_radius, narrow_band=self._particle_band,
-                        exclude=self.phi_obs)
+                        exclude=self.phi_obs, surface_max=2 * s.particle_max,  # CODE-LIQ-029
+                        colour_grid=cgrid)
         if s.robust_collisions:  # particles just seeded inside solids
             self._collide(None)
         if s.use_apic:

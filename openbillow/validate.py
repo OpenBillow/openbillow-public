@@ -90,10 +90,41 @@ def gas(s):
     _enum("fire_model", s.fire_model, ("MANTAFLOW", "COMBUSTION", "FLAME_FRONT", "DIFFUSION"))
     _num("noise_upres", s.noise_upres, 1, integer=True)
     _num("noise_pos_scale", s.noise_pos_scale, 0, lo_open=True)
+    _num("turbulence", s.turbulence, 0)
+    _num("turbulence_size", s.turbulence_size, 0, lo_open=True)
+    _num("turbulence_speed", s.turbulence_speed, 0)
+    _num("turbulence_octaves", s.turbulence_octaves, 1, integer=True)
+    _num("turbulence_edge", s.turbulence_edge, 0)
+    if s.turbulence_edge > 1:
+        _fail("turbulence_edge", f"must be <= 1, got {s.turbulence_edge!r}")
+    _num("reaction_shell", s.reaction_shell, 0, integer=True)
+    if s.use_ink:  # CODE-GAS-055
+        _num("ink_sampling", s.ink_sampling, 1, integer=True)
+        if s.ink_sampling > 16:
+            _fail("ink_sampling", f"must be <= 16, got {s.ink_sampling!r}")
+        _num("ink_upres", s.ink_upres, 1, integer=True)
+        if s.ink_upres > 4:
+            _fail("ink_upres", f"must be <= 4, got {s.ink_upres!r}")
+        _num("ink_viscosity", s.ink_viscosity, 0)
+        _num("ink_irregularity", s.ink_irregularity, 0)
+        _num("ink_irregularity_size", s.ink_irregularity_size, 0, lo_open=True)
+        if s.use_noise:
+            _fail("use_ink", "ink and noise cannot be on together")
+        if s.dimensions != 3:
+            _fail("use_ink", "ink needs a 3D domain")
+        if any(f.flow_type != "SMOKE" for f in s.flows):
+            _fail("use_ink", "ink needs smoke flows only (no fire)")
+        if any(not 0 <= int(f.ink_colour) <= 7 for f in s.flows):  # CODE-GAS-056
+            _fail("ink_colour", "must be 0 to 7")
+    if s.reaction_shell > 8:
+        _fail("reaction_shell", f"must be at most 8 cells, got {s.reaction_shell}")
     if s.fire_model in ("COMBUSTION", "FLAME_FRONT", "DIFFUSION"):
         _num("flame_ignition", s.flame_ignition, 0, lo_open=True)
         if not s.flame_ignition < s.flame_max_temp:
             _fail("flame_max_temp", f"must be above flame_ignition ({s.flame_ignition}), got {s.flame_max_temp}")
+    if s.fire_model == "COMBUSTION":
+        _num("flame_spread", s.flame_spread, 0)
+        _num("flame_smoke_density", s.flame_smoke_density, 0)
     if s.fire_model == "FLAME_FRONT":
         _num("flame_speed", s.flame_speed, 0, lo_open=True)
         _num("ambient_kelvin", s.ambient_kelvin, 0, lo_open=True)
@@ -131,11 +162,36 @@ def gas(s):
             _fail("use_viscosity", f"must be a bool, got {s.use_viscosity!r}")
     for i, f in enumerate(s.flows):
         _enum(f"flows[{i}].flow_type", f.flow_type, ("SMOKE", "FIRE", "BOTH"))
+        if not isinstance(f.fuel_noise, (bool, np.bool_)):
+            _fail(f"flows[{i}].fuel_noise", f"must be a bool, got {f.fuel_noise!r}")
+        _num(f"flows[{i}].fuel_noise_size", f.fuel_noise_size, 0, lo_open=True)
+        _num(f"flows[{i}].fuel_noise_detail", f.fuel_noise_detail, 0, integer=True)
+        if f.fuel_noise_detail > 8:
+            _fail(f"flows[{i}].fuel_noise_detail", f"must be at most 8, got {f.fuel_noise_detail!r}")
+        _num(f"flows[{i}].fuel_noise_min", f.fuel_noise_min, 0)
+        _num(f"flows[{i}].fuel_noise_max", f.fuel_noise_max, 0)
+        if f.fuel_noise_max < f.fuel_noise_min:
+            _fail(f"flows[{i}].fuel_noise_max", f"must be at least fuel_noise_min ({f.fuel_noise_min}), "
+                  f"got {f.fuel_noise_max!r}")
+        _num(f"flows[{i}].fuel_noise_speed", f.fuel_noise_speed, 0)
+        _num(f"flows[{i}].ignite_core", f.ignite_core, 0)
+        if f.ignite_core > 1:
+            _fail(f"flows[{i}].ignite_core", f"must be at most 1, got {f.ignite_core!r}")
+        if not isinstance(f.liquid_source, str):
+            _fail(f"flows[{i}].liquid_source", f"must be a folder path, got {f.liquid_source!r}")
+        _num(f"flows[{i}].liquid_band", f.liquid_band, 0, lo_open=True)
+        _num(f"flows[{i}].ignite_frame", f.ignite_frame, 0, integer=True)
+        _num(f"flows[{i}].ignite_radius", f.ignite_radius, 0)
+        _num(f"flows[{i}].ignite_speed", f.ignite_speed, 0)
+        _num(f"flows[{i}].ignite_warmup", f.ignite_warmup, 0)
 
 
 def liquid(s):
     common(s)
     _num("particle_number", s.particle_number, 1, integer=True)
+    _num("particle_relax", s.particle_relax, 0, integer=True)
+    _num("particle_relax_radius", s.particle_relax_radius, 0, lo_open=True)
+    _num("particle_relax_strength", s.particle_relax_strength, 0)
     _num("mesh_scale", s.mesh_scale, 1, integer=True)
     _num("particle_scale", s.particle_scale, 1, integer=True)
     _enum("mesh_generator", s.mesh_generator, ("IMPROVED", "UNION", "ANISOTROPIC"))
@@ -151,5 +207,10 @@ def liquid(s):
             _num(f"sndparticle {label} potential Max", hi)
             if not hi > lo:
                 _fail(f"sndparticle {label} potential", f"Max ({hi}) must be greater than Min ({lo})")
+    _num("colour_diffusion", s.colour_diffusion, 0)
     for i, f in enumerate(s.flows):
         _enum(f"flows[{i}].behavior", f.behavior, ("GEOMETRY", "INFLOW", "OUTFLOW"))
+        if len(f.colour) != 3:
+            _fail(f"flows[{i}].colour", "needs 3 values (r, g, b)")
+        for c in f.colour:
+            _num(f"flows[{i}].colour", c, 0)

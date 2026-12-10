@@ -2,10 +2,11 @@
 """Bake folder format: `bake.json` (settings) + `objects.npz` (mesh arrays)
 <-> `DomainSettings`.
 
-bake.json: {"schema", "openbillow_version", "domain_type" (GAS | LIQUID),
+bake.json: {"schema", "openbillow_version", "domain_type" (GAS | LIQUID | THIN_FILM),
             "frame_start", "frame_end", "domain": {...}, "flows": [{"name", "key", ...}],
             "obstacles": [...], "guides": [...]}
-Gas: DomainSettings / MeshFlow; liquid: LiquidSettings / LiquidFlow.
+Gas: DomainSettings / MeshFlow; liquid: LiquidSettings / LiquidFlow; thin film (CODE-LIQ-032):
+FilmSettings / FilmSource in "flows", no obstacles, guides or force fields.
 objects.npz, per object key K: K_verts (n,3 f32), K_tris (m,3 i32),
 K_matrix (4,4) or (k,4,4), and K_times (k,) when animated.
 """
@@ -22,8 +23,33 @@ from . import __version__
 from .forcefields import EffectorWeights, ForceField
 from .liquid import LiquidFlow, LiquidSettings
 from .solver import ANIM_FIELDS, DomainSettings, MeshFlow, MeshGuide, MeshObstacle
+from .thin_film import FilmSettings, FilmSource
 
-SCHEMA = 27  # 27: gas flow keyframed density/temperature/fuel_amount/velocity_factor (flowN_anim_times/_anim_values; older bakes: constant);
+SCHEMA = 48  # 48: gas ink_outflow (CODE-GAS-057; older bakes read False, ink piles up at open sides).
+# 47: gas flow ink_colour (CODE-GAS-056; older bakes read 0, one colour).
+# 46: DIFFUSION writes and checkpoints the `soot` grid (no new settings; older checkpoints lack it).
+# 45: gas use_ink and ink_* (CODE-GAS-055; older bakes read ink off).
+# 44: liquid use_colour, colour_diffusion, flow colour (CODE-LIQ-030; older bakes read False, no colour).
+# 43: domain_type THIN_FILM (CODE-LIQ-032; older readers refuse it by the schema number).
+# 42: 42: domain reaction_shell. 41: gas flow ignite_warmup. 40: gas flow liquid_source, liquid_band, ignite_frame, ignite_radius, ignite_speed
+# (CODE-SOL-026; older bakes read "", the flow's mesh emits);
+# 39: gas flow ignite_core (CODE-ADD-043; older bakes read 0, whole flow heated);
+# 38: gas turbulence_edge (CODE-GAS-054; older bakes read 0, push grows with smoke);
+# 37: real_units on gas and liquid domains (CODE-SOL-024; older bakes read False,
+# Blender's domain-relative buoyancy and Strength);
+# 36: liquid inflow_feed (CODE-LIQ-028; older bakes read False, obstacle faces
+# next to an inflow stay closed);
+# 35: gas flow fuel_noise* (CODE-GAS-051; older bakes read fuel_noise False, off);
+# 34: gas flame_smoke_density (CODE-GAS-052; older bakes read 0, off);
+# 33: gas flame_spread (CODE-GAS-049; older bakes read 0, off);
+# 32: liquid initial_velocity_grid (CODE-LIQ-026; older bakes read False: initial velocity
+# only on new particles, first-frame step size without it, GEOMETRY flows re-sampled every first-frame substep);
+# 31: liquid walls_outside (CODE-LIQ-027; older bakes read False, walls inside the box), and
+# Wall Contact now applies to Union (older Union bakes read mesh_wall_contact False);
+# 30: liquid volume_correction_mesh (CODE-LIQ-026; older bakes read False, their look unchanged);
+# 29: liquid particle_relax (CODE-LIQ-025; older bakes read 0, off);
+# 28: gas turbulence, turbulence_size, turbulence_speed, turbulence_octaves (older bakes read 0, off);
+# 27: gas flow keyframed density/temperature/fuel_amount/velocity_factor (flowN_anim_times/_anim_values; older bakes: constant);
 # 26: liquid sndparticle_stochastic (older bakes read as off, their look unchanged);
 # 25: liquid viscosity_first (CODE-LIQ-023; older bakes read as off, their look unchanged);
 # 24: liquid mesh_smoothen_final (older bakes read as 0, their look unchanged);
@@ -52,7 +78,8 @@ _GUIDE_FIELDS = _OBS_FIELDS + ("guide_mode", "vel_multi")
 _SKIP = ("flows", "obstacles", "guides", "force_fields", "effector_weights")
 _FIELD_TUPLES = ("location", "z_axis")
 _FIELD_FIELDS = tuple(f.name for f in dataclasses.fields(ForceField) if f.name not in ("matrix", "frames"))
-_TUPLE_FIELDS = ("min_corner", "size", "gravity", "velocity_coord", "domain_mat3")
+_TUPLE_FIELDS = ("min_corner", "size", "gravity", "velocity_coord", "domain_mat3", "colour")
+_FILM_TUPLES = ("shape", "origin")  # FilmSettings.gravity is a magnitude
 
 
 def _fields(cls, skip=()):
@@ -64,9 +91,14 @@ _TYPES = {
     "GAS": (DomainSettings, _fields(DomainSettings, _SKIP), MeshFlow,
             ("flow_type", "density", "temperature", "surface_distance", "volume_density",
              "plane_init", "fuel_amount", "emit_start", "emit_end", "use_initial_velocity",
-             "velocity_factor", "velocity_normal", "velocity_coord")),
+             "velocity_factor", "velocity_normal", "velocity_coord", "fuel_noise", "fuel_noise_size",
+             "fuel_noise_detail", "fuel_noise_min", "fuel_noise_max", "fuel_noise_speed", "ignite_core",
+             "ink_colour", "liquid_source", "liquid_band", "ignite_frame", "ignite_radius", "ignite_speed", "ignite_warmup")),
     "LIQUID": (LiquidSettings, _fields(LiquidSettings, _SKIP), LiquidFlow,
                _fields(LiquidFlow, ("verts", "tris", "matrix", "frames", "anim", "anim_times"))),
+    # frame_start lives at the top of bake.json; sources are the flows
+    "THIN_FILM": (FilmSettings, _fields(FilmSettings, ("sources", "frame_start")), FilmSource,
+                  _fields(FilmSource, ("verts", "tris", "matrix", "frames", "anim", "anim_times"))),
 }
 
 
@@ -94,11 +126,32 @@ def _pack(arrays: dict, key: str, o) -> None:
         arrays[f"{key}_anim_names"] = np.array(names)
 
 
-def write_bake(folder: str, settings: DomainSettings | LiquidSettings, frame_start: int,
+def _write_film(folder, settings: FilmSettings, frame_start, frame_end, flow_names) -> None:
+    _, dom_fields, _, flow_fields = _TYPES["THIN_FILM"]
+    flow_names = flow_names or [f"Source{i}" for i in range(len(settings.sources))]
+    arrays: dict[str, np.ndarray] = {}
+    flows = []
+    for i, (n, f) in enumerate(zip(flow_names, settings.sources)):
+        k = f"flow{i}"
+        _pack(arrays, k, f)
+        flows.append({"name": n, "key": k, **{a: _value(a, getattr(f, a)) for a in flow_fields}})
+    doc = {"schema": SCHEMA, "openbillow_version": __version__, "domain_type": "THIN_FILM",
+           "frame_start": int(frame_start), "frame_end": int(frame_end),
+           "domain": {a: list(v) if a in _FILM_TUPLES else v
+                      for a, v in ((a, getattr(settings, a)) for a in dom_fields)}, "flows": flows}
+    np.savez(os.path.join(folder, "objects.npz"), **arrays)
+    with open(os.path.join(folder, "bake.json"), "w") as fh:
+        json.dump(doc, fh, indent=2)
+        fh.write("\n")
+
+
+def write_bake(folder: str, settings: DomainSettings | LiquidSettings | FilmSettings, frame_start: int,
                frame_end: int, flow_names: list[str] | None = None,
                obstacle_names: list[str] | None = None,
                guide_names: list[str] | None = None) -> None:
     os.makedirs(folder, exist_ok=True)
+    if isinstance(settings, FilmSettings):
+        return _write_film(folder, settings, frame_start, frame_end, flow_names)
     dtype = "LIQUID" if isinstance(settings, LiquidSettings) else "GAS"
     _, dom_fields, _, flow_fields = _TYPES[dtype]
     flow_names = flow_names or [f"Flow{i}" for i in range(len(settings.flows))]
@@ -155,7 +208,7 @@ def _unpack(npz, entry: dict, cls, fields):
     return cls(npz[f"{k}_verts"], npz[f"{k}_tris"], m, times, **kw)
 
 
-def read_bake(folder: str) -> tuple[DomainSettings | LiquidSettings, int, int]:
+def read_bake(folder: str) -> tuple[DomainSettings | LiquidSettings | FilmSettings, int, int]:
     """-> (settings, frame_start, frame_end). Unknown keys are ignored; no
     domain_type (schema < 5) means GAS."""
     with open(os.path.join(folder, "bake.json")) as fh:
@@ -166,12 +219,34 @@ def read_bake(folder: str) -> tuple[DomainSettings | LiquidSettings, int, int]:
     if dtype not in _TYPES:
         raise ValueError(f"unknown domain_type {dtype!r}")
     cls, dom_fields, flow_cls, flow_fields = _TYPES[dtype]
+    if dtype == "THIN_FILM":
+        dom = {a: (tuple(v) if a in _FILM_TUPLES else v)
+               for a, v in doc.get("domain", {}).items() if a in dom_fields}
+        with np.load(os.path.join(folder, "objects.npz")) as npz:
+            sources = [_unpack(npz, e, flow_cls, flow_fields) for e in doc.get("flows", [])]
+        settings = cls(**dom, frame_start=int(doc["frame_start"]), sources=sources)
+        settings.validate()
+        return settings, int(doc["frame_start"]), int(doc["frame_end"])
     dom = {a: (tuple(v) if a in _TUPLE_FIELDS else v)
            for a, v in doc.get("domain", {}).items() if a in dom_fields}
     if doc.get("schema", 0) < 20:
         dom["use_viscosity"] = False  # before 20 FLAME_FRONT had no viscosity
+    if doc.get("schema", 0) < 48 and dtype == "GAS":
+        dom["ink_outflow"] = False
     if doc.get("schema", 0) < 26 and dtype == "LIQUID":
         dom["sndparticle_stochastic"] = False  # before 26 secondary counts were truncated
+    if doc.get("schema", 0) < 29 and dtype == "LIQUID":
+        dom["particle_relax"] = 0  # before 29 particles were never relaxed
+    if doc.get("schema", 0) < 30 and dtype == "LIQUID":
+        dom["volume_correction_mesh"] = False  # before 30 the correction held phi = 0
+    if doc.get("schema", 0) < 31 and dtype == "LIQUID":
+        dom["walls_outside"] = False  # before 31 the wall layer was inside the domain box
+        if dom.get("mesh_generator") == "UNION":
+            dom["mesh_wall_contact"] = False  # before 31 Fast (Union) ignored Wall Contact
+    if doc.get("schema", 0) < 32 and dtype == "LIQUID":
+        dom["initial_velocity_grid"] = False  # before 32 initial velocity reached only the particles
+    if doc.get("schema", 0) < 36 and dtype == "LIQUID":
+        dom["inflow_feed"] = False  # before 36 obstacle faces next to an inflow stayed closed
     if (doc.get("schema", 0) < 17 and dom.get("mesh_generator") == "ANISOTROPIC"
             and abs(dom.get("mesh_particle_radius", 2.0) - 2.0) < 1e-4):
         dom["mesh_particle_radius"] = 1.1447  # before 17 High Quality ignored it and looked like this

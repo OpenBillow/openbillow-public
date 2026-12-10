@@ -25,8 +25,11 @@ Differences from Mantaflow, none of which change the converged answer:
   of Jacobi-CG to 1e-4 * accuracy (the same answer to within that tolerance).
 - Coarse-vertex selection (GridMg::genCoarseGrid, a serial greedy pass) runs as
   a one-thread Warp CPU kernel; everything per iteration runs on the GPU.
-  High Quality uses a parallel rule on the GPU instead (`parallel_coarsening`):
-  a different preconditioner, so other iteration counts, same converged answer.
+  High Quality smoke and every liquid use a parallel rule on the GPU instead
+  (`parallel_coarsening`), with levels below Mantaflow's coarsest down to 64 vertices
+  or fewer: a different preconditioner, so other iteration counts, same converged answer.
+  Liquid rebuilds the hierarchy every substep, where the CPU pass and a ~200-vertex dense
+  pseudo-inverse cost more than the CG iterations (CODE-LIQ-024).
 """
 from __future__ import annotations
 
@@ -664,18 +667,27 @@ def _mg_residual0_kernel(t0: wp.array3d(dtype=wp.int32), a0: wp.array3d(dtype=wp
 @wp.func
 def _stencil27_sum(a: wp.array4d(dtype=wp.float32), t: wp.array3d(dtype=wp.int32),
                    x: wp.array3d(dtype=wp.float32), v: wp.vec3i, with_centre: int):
+    """Sum of A(v, n) x(n) over the active neighbours n (and v itself with with_centre). Branchless:
+    every load uses a clamped index and the term is selected afterwards, so the 26 neighbours' loads
+    overlap instead of waiting on each other; the coarse smoothing launches were latency-bound at
+    about 10 us each whatever the level size (CODE-LIQ-024). Same terms in the same order as before."""
     s = float(0.0)
+    hi = wp.vec3i(x.shape[0] - 1, x.shape[1] - 1, x.shape[2] - 1)
     for dz in range(-1, 2):
         for dy in range(-1, 2):
             for dx in range(-1, 2):
-                if dx == 0 and dy == 0 and dz == 0 and with_centre == 0:
-                    continue
                 n = v + wp.vec3i(dx, dy, dz)
-                if n[0] < 0 or n[1] < 0 or n[2] < 0 or n[0] >= x.shape[0] or n[1] >= x.shape[1] or n[2] >= x.shape[2]:
-                    continue
-                if t[n[0], n[1], n[2]] == VT_INACTIVE:
-                    continue
-                s += _coef(a, v, n) * x[n[0], n[1], n[2]]
+                c = wp.vec3i(wp.clamp(n[0], 0, hi[0]), wp.clamp(n[1], 0, hi[1]), wp.clamp(n[2], 0, hi[2]))
+                ok = c[0] == n[0] and c[1] == n[1] and c[2] == n[2] and t[c[0], c[1], c[2]] != VT_INACTIVE
+                if dx == 0 and dy == 0 and dz == 0:
+                    ok = ok and with_centre != 0
+                sc = (dx + 1) + 3 * (dy + 1) + 9 * (dz + 1)
+                coef = float(0.0)
+                if sc >= 13:
+                    coef = a[v[0], v[1], v[2], sc - 13]
+                else:
+                    coef = a[c[0], c[1], c[2], 13 - sc]
+                s += wp.where(ok, coef * x[c[0], c[1], c[2]], 0.0)
     return s
 
 
@@ -739,64 +751,102 @@ def _mg_interp_add_kernel(tf: wp.array3d(dtype=wp.int32), xf: wp.array3d(dtype=w
 
 
 @wp.kernel
-def _mg_coarsest_kernel(act: wp.array(dtype=wp.vec3i), m: wp.array2d(dtype=wp.float32),
+def _mg_coarsest_kernel(act: wp.array(dtype=wp.vec3i), m: wp.array(dtype=wp.float32),
+                        count: wp.array(dtype=wp.int32),
                         b: wp.array3d(dtype=wp.float32), x: wp.array3d(dtype=wp.float32)):
-    """Coarsest level: x = minv b over the active vertices (minv from _invert_coarsest)."""
+    """Coarsest level: x = minv b over the count[0] active vertices (minv from _invert_coarsest, row-major
+    count x count). The buffers have a fixed capacity, so a rebuild does not invalidate the CUDA graphs."""
     r = wp.tid()
+    n = count[0]
+    if r >= n:
+        return
     s = float(0.0)
-    for c in range(act.shape[0]):
+    for c in range(n):
         p = act[c]
-        s += m[r, c] * b[p[0], p[1], p[2]]
+        s += m[r * n + c] * b[p[0], p[1], p[2]]
     q = act[r]
     x[q[0], q[1], q[2]] = s
 
 
+_vec14 = wp.types.vector(length=14, dtype=wp.float32)
+
+
 @wp.kernel
-def _mg_galerkin_kernel(tf: wp.array3d(dtype=wp.int32), af: wp.array4d(dtype=wp.float32),
-                        a0: wp.array3d(dtype=wp.float32), ai: wp.array3d(dtype=wp.float32),
-                        aj: wp.array3d(dtype=wp.float32), ak: wp.array3d(dtype=wp.float32),
-                        fine_is_l0: int, tc: wp.array3d(dtype=wp.int32),
-                        ac: wp.array4d(dtype=wp.float32)):
-    """knGenCoarseGridOperator: A_l = R A_{l-1} I over the paths
-    V <-R- U <-A- W <-I- N (generic l > 1 form; for l = 1 the fine matrix is
-    read from the 7-point level-0 arrays, the same sum as Mantaflow's paths)."""
+def _mg_galerkin1_kernel(tf: wp.array3d(dtype=wp.int32), a0: wp.array3d(dtype=wp.float32),
+                         ai: wp.array3d(dtype=wp.float32), aj: wp.array3d(dtype=wp.float32),
+                         ak: wp.array3d(dtype=wp.float32), tc: wp.array3d(dtype=wp.int32),
+                         ac: wp.array4d(dtype=wp.float32)):
+    """knGenCoarseGridOperator for level 1, A_1 = R A_0 I over the paths V <-R- U <-A- W <-I- N, the
+    sum reordered: for each fine vertex u
+    under v, only the 7 stencil neighbours w of the level-0 matrix, then the coarse vertices n that
+    interpolate to w. About 4x fewer steps, summed in registers (CODE-LIQ-024: the level-1 build
+    took 4 ms of every liquid substep at 128x64x64)."""
     i, j, k = wp.tid()
+    acc = _vec14()
+    if tc[i, j, k] != VT_INACTIVE:
+        fx, fy, fz = tf.shape[0], tf.shape[1], tf.shape[2]
+        cx, cy, cz = tc.shape[0], tc.shape[1], tc.shape[2]
+        for uz in range(wp.max(0, 2 * k - 1), wp.min(fz - 1, 2 * k + 1) + 1):
+            for uy in range(wp.max(0, 2 * j - 1), wp.min(fy - 1, 2 * j + 1) + 1):
+                for ux in range(wp.max(0, 2 * i - 1), wp.min(fx - 1, 2 * i + 1) + 1):
+                    if tf[ux, uy, uz] == VT_INACTIVE:
+                        continue
+                    u = wp.vec3i(ux, uy, uz)
+                    rw = _odd_weight(u)
+                    for m in range(7):
+                        d = wp.vec3i(0, 0, 0)
+                        if m > 0:
+                            d[(m - 1) // 2] = 1 - 2 * ((m - 1) % 2)
+                        w = u + d
+                        if w[0] < 0 or w[1] < 0 or w[2] < 0 or w[0] >= fx or w[1] >= fy or w[2] >= fz:
+                            continue
+                        if tf[w[0], w[1], w[2]] == VT_INACTIVE:
+                            continue
+                        c = rw * _coef7(a0, tf, ai, aj, ak, u, w) * _odd_weight(w)
+                        if c == 0.0:
+                            continue
+                        for nz in range(w[2] // 2, wp.min(cz - 1, (w[2] + 1) // 2) + 1):
+                            for ny in range(w[1] // 2, wp.min(cy - 1, (w[1] + 1) // 2) + 1):
+                                for nx in range(w[0] // 2, wp.min(cx - 1, (w[0] + 1) // 2) + 1):
+                                    sc = (nx - i + 1) + 3 * (ny - j + 1) + 9 * (nz - k + 1)
+                                    if sc < 13 or tc[nx, ny, nz] == VT_INACTIVE:
+                                        continue
+                                    acc[sc - 13] = acc[sc - 13] + c
     for s in range(14):
-        ac[i, j, k, s] = 0.0
-    if tc[i, j, k] == VT_INACTIVE:
-        return
-    v = wp.vec3i(i, j, k)
+        ac[i, j, k, s] = acc[s]
+
+
+@wp.kernel
+def _mg_galerkin_entry_kernel(tf: wp.array3d(dtype=wp.int32), af: wp.array4d(dtype=wp.float32),
+                              tc: wp.array3d(dtype=wp.int32), ac: wp.array4d(dtype=wp.float32)):
+    """knGenCoarseGridOperator for levels 2 and below (27-point fine stencil), one thread per stored entry
+    (coarse vertex v, stencil entry s) instead of per vertex, so the small levels fill the GPU."""
+    i, j, k, s = wp.tid()
+    sc = s + 13
+    nx = i + sc % 3 - 1
+    ny = j + (sc // 3) % 3 - 1
+    nz = k + sc // 9 - 1
     fx, fy, fz = tf.shape[0], tf.shape[1], tf.shape[2]
-    cx, cy, cz = tc.shape[0], tc.shape[1], tc.shape[2]
-    for uz in range(wp.max(0, 2 * k - 1), wp.min(fz - 1, 2 * k + 1) + 1):
-        for uy in range(wp.max(0, 2 * j - 1), wp.min(fy - 1, 2 * j + 1) + 1):
-            for ux in range(wp.max(0, 2 * i - 1), wp.min(fx - 1, 2 * i + 1) + 1):
-                u = wp.vec3i(ux, uy, uz)
-                if tf[ux, uy, uz] == VT_INACTIVE:
-                    continue
-                rw = _odd_weight(u)
-                for nz in range(wp.max(0, uz - 1) // 2, wp.min(cz - 1, (uz + 2) // 2) + 1):
-                    for ny in range(wp.max(0, uy - 1) // 2, wp.min(cy - 1, (uy + 2) // 2) + 1):
-                        for nx in range(wp.max(0, ux - 1) // 2, wp.min(cx - 1, (ux + 2) // 2) + 1):
-                            if tc[nx, ny, nz] == VT_INACTIVE:
-                                continue
-                            sc = (nx - i + 1) + 3 * (ny - j + 1) + 9 * (nz - k + 1)
-                            if sc < 13:
-                                continue
-                            acc = float(0.0)
-                            for wz in range(wp.max(0, wp.max(uz - 1, 2 * nz - 1)), wp.min(fz - 1, wp.min(uz + 1, 2 * nz + 1)) + 1):
-                                for wy in range(wp.max(0, wp.max(uy - 1, 2 * ny - 1)), wp.min(fy - 1, wp.min(uy + 1, 2 * ny + 1)) + 1):
-                                    for wx in range(wp.max(0, wp.max(ux - 1, 2 * nx - 1)), wp.min(fx - 1, wp.min(ux + 1, 2 * nx + 1)) + 1):
-                                        if tf[wx, wy, wz] == VT_INACTIVE:
-                                            continue
-                                        w = wp.vec3i(wx, wy, wz)
-                                        a = float(0.0)
-                                        if fine_is_l0 != 0:
-                                            a = _coef7(a0, tf, ai, aj, ak, u, w)
-                                        else:
-                                            a = _coef(af, u, w)
-                                        acc += a * _odd_weight(w)
-                            ac[i, j, k, sc - 13] = ac[i, j, k, sc - 13] + rw * acc
+    acc = float(0.0)
+    if (tc[i, j, k] != VT_INACTIVE and nx < tc.shape[0] and ny < tc.shape[1] and nz < tc.shape[2]
+            and nx >= 0 and ny >= 0):
+        if tc[nx, ny, nz] != VT_INACTIVE:
+            for uz in range(wp.max(0, 2 * k - 1), wp.min(fz - 1, 2 * k + 1) + 1):
+                for uy in range(wp.max(0, 2 * j - 1), wp.min(fy - 1, 2 * j + 1) + 1):
+                    for ux in range(wp.max(0, 2 * i - 1), wp.min(fx - 1, 2 * i + 1) + 1):
+                        if tf[ux, uy, uz] == VT_INACTIVE:
+                            continue
+                        u = wp.vec3i(ux, uy, uz)
+                        part = float(0.0)
+                        for wz in range(wp.max(0, wp.max(uz - 1, 2 * nz - 1)), wp.min(fz - 1, wp.min(uz + 1, 2 * nz + 1)) + 1):
+                            for wy in range(wp.max(0, wp.max(uy - 1, 2 * ny - 1)), wp.min(fy - 1, wp.min(uy + 1, 2 * ny + 1)) + 1):
+                                for wx in range(wp.max(0, wp.max(ux - 1, 2 * nx - 1)), wp.min(fx - 1, wp.min(ux + 1, 2 * nx + 1)) + 1):
+                                    if tf[wx, wy, wz] == VT_INACTIVE:
+                                        continue
+                                    w = wp.vec3i(wx, wy, wz)
+                                    part += _coef(af, u, w) * _odd_weight(w)
+                        acc += _odd_weight(u) * part
+    ac[i, j, k, s] = acc
 
 
 # ---- coarse-vertex selection (GridMg::genCoarseGrid with NKMinHeap), CPU -----------
@@ -956,6 +1006,16 @@ def _level_sizes(shape) -> list[tuple[int, int, int]]:
     return sizes
 
 
+def _deeper_sizes(last) -> list[tuple[int, int, int]]:
+    """Levels below Mantaflow's coarsest, used with parallel coarsening: halve until 64 vertices or fewer
+    (or all sides <= 3), so the dense coarsest inverse is cheap enough to redo every substep
+    (CODE-LIQ-024: about 200 active vertices took an 8 ms pseudo-inverse per liquid solve at 128x64x64)."""
+    sizes = [last]
+    while max(sizes[-1]) > 3 and int(np.prod(sizes[-1])) > 64:
+        sizes.append(tuple((s + 2) // 2 for s in sizes[-1]))
+    return sizes[1:]
+
+
 # Eigenvalues below this fraction of the largest count as zero on the coarsest level. Its matrix
 # holds float32 Galerkin values, so a block that should be singular (closed domain or sealed pocket
 # with no pinned cell) keeps an eigenvalue of 1e-11 to 3e-8 of the largest; inverting that stalls CG.
@@ -1060,14 +1120,17 @@ class MGPressureSolver:
         self._st_value = 0.0
         self.res_host = wp.zeros(1, dtype=f32, device="cpu", pinned=d.is_cuda)
         self.sizes = _level_sizes(sh)
+        self.top_mantaflow = len(self.sizes) - 1  # Mantaflow's coarsest level (serial coarsening)
+        self.sizes += _deeper_sizes(self.sizes[-1])
+        self.top = self.top_mantaflow  # coarsest level of the current build
         self.t = [wp.zeros(s, dtype=wp.int32, device=d) for s in self.sizes]
         self.x = [wp.zeros(s, dtype=f32, device=d) for s in self.sizes]  # x[0] is CG's tmp
         self.b = [None] + [wp.zeros(s, dtype=f32, device=d) for s in self.sizes[1:]]
         self.r = [self.r0] + [wp.zeros(s, dtype=f32, device=d) for s in self.sizes[1:-1]]
         self.a = [None] + [wp.zeros(s + (14,), dtype=f32, device=d) for s in self.sizes[1:]]
-        self._dummy4 = wp.zeros((1, 1, 1, 14), dtype=f32, device=d)
-        self.act = None
-        self.minv = None
+        self.act = None  # active coarsest vertices, capacity = vertices of level self.top
+        self.minv = None  # flat count x count inverse, capacity squared
+        self.ncoarse = wp.zeros(1, dtype=wp.int32, device=d)
         self.n = int(np.prod(sh))
         self.padded = (self.n + BLOCK - 1) // BLOCK * BLOCK
 
@@ -1106,12 +1169,12 @@ class MGPressureSolver:
     def _coarsen(self, parallel: bool):
         """Fill the type grids self.t[1:] from self.t[0]."""
         if parallel:
-            for l in range(1, len(self.sizes)):
+            for l in range(1, self.top + 1):
                 wp.launch(_coarsen_parallel_kernel, dim=self.sizes[l],
                           inputs=[self.t[l - 1], self.t[l]], device=self.device)
             return
-        types = _coarse_types(self.t[0].numpy(), self.sizes)
-        for l in range(1, len(self.sizes)):
+        types = _coarse_types(self.t[0].numpy(), self.sizes[:self.top + 1])
+        for l in range(1, self.top + 1):
             self.t[l].assign(types[l])
 
     def _build(self, flags, pin_needed: bool, parallel: bool, weights_only: bool = False):
@@ -1119,6 +1182,10 @@ class MGPressureSolver:
         the coarse types are only rebuilt if the level-0 types changed."""
         d = self.device
         t_start = time.perf_counter()
+        top = len(self.sizes) - 1 if parallel else self.top_mantaflow
+        if top != self.top:
+            self.top = top
+            self._graphs = {}  # the V-cycle launches another set of levels
         if weights_only:
             if self._t0_old is None:
                 self._t0_old = wp.zeros(self.shape, dtype=wp.int32, device=d)
@@ -1152,12 +1219,13 @@ class MGPressureSolver:
             self._coarsen(parallel)
         wp.synchronize_device(d)
         t_coarsen = time.perf_counter()
-        for l in range(1, len(self.sizes)):
-            wp.launch(_mg_galerkin_kernel, dim=self.sizes[l],
-                      inputs=[self.t[l - 1], self._dummy4 if l == 1 else self.a[l - 1],
-                              self.a0, self.ai, self.aj, self.ak, int(l == 1), self.t[l], self.a[l]],
-                      device=d)
-        last = len(self.sizes) - 1
+        if self.top >= 1:
+            wp.launch(_mg_galerkin1_kernel, dim=self.sizes[1],
+                      inputs=[self.t[0], self.a0, self.ai, self.aj, self.ak, self.t[1], self.a[1]], device=d)
+        for l in range(2, self.top + 1):
+            wp.launch(_mg_galerkin_entry_kernel, dim=self.sizes[l] + (14,),
+                      inputs=[self.t[l - 1], self.a[l - 1], self.t[l], self.a[l]], device=d)
+        last = self.top
         wp.synchronize_device(d)
         t_galerkin = time.perf_counter()
         if last == 0:
@@ -1165,8 +1233,18 @@ class MGPressureSolver:
                                       self.t[0].numpy())
         else:
             act, minv = _dense_coarsest(self.a[last].numpy(), self.t[last].numpy())
-        self.act = wp.array(act.reshape(-1, 3), dtype=wp.vec3i, device=d)
-        self.minv = wp.array(minv, dtype=wp.float32, device=d)
+        cap = int(np.prod(self.sizes[last]))
+        if self.act is None or self.act.shape[0] != cap:
+            self.act = wp.zeros(cap, dtype=wp.vec3i, device=d)
+            self.minv = wp.zeros(cap * cap, dtype=wp.float32, device=d)
+            self._graphs = {}
+        m = len(act)
+        if m:
+            cpu = wp.get_device("cpu")
+            wp.copy(self.act, wp.array(np.ascontiguousarray(act.reshape(-1, 3)), dtype=wp.vec3i, device=cpu), count=m)
+            wp.copy(self.minv, wp.array(np.ascontiguousarray(minv, np.float32).ravel(), dtype=wp.float32, device=cpu),
+                    count=m * m)
+        self.ncoarse.assign(np.array([m], np.int32))
         self.builds += 1
         t_end = time.perf_counter()
         self.build_ms = {name: (b - a) * 1000 for name, a, b in (
@@ -1180,7 +1258,7 @@ class MGPressureSolver:
         """One V-cycle on A x[0] = residual (GridMg::doVCycle from x = 0),
         1 pre- and 1 post-smoothing step."""
         d = self.device
-        top = len(self.sizes) - 1
+        top = self.top
         lvl0 = [self.t[0], self.a0, self.ai, self.aj, self.ak, self.residual]
         self.x[0].zero_()
         for l in range(top):
@@ -1196,7 +1274,7 @@ class MGPressureSolver:
             wp.launch(_mg_restrict_kernel, dim=self.sizes[l + 1],
                       inputs=[self.t[l], self.r[l], self.t[l + 1], self.b[l + 1], self.x[l + 1]], device=d)
         wp.launch(_mg_coarsest_kernel, dim=self.act.shape[0],
-                  inputs=[self.act, self.minv, self.b[top] if top else self.residual, self.x[top]], device=d)
+                  inputs=[self.act, self.minv, self.ncoarse, self.b[top] if top else self.residual, self.x[top]], device=d)
         for l in range(top - 1, -1, -1):
             wp.launch(_mg_interp_add_kernel, dim=self.sizes[l],
                       inputs=[self.t[l], self.x[l], self.t[l + 1], self.x[l + 1]], device=d)
@@ -1274,7 +1352,8 @@ class MGPressureSolver:
         divergence_grid: per-cell target divergence added to the rhs, or None.
         curv (with phi): curvature for the surface tension jump `surface_tension` * curv.
         parallel_coarsening: pick the coarse vertices on the GPU instead of Mantaflow's
-        serial CPU pass (High Quality only; Classic stays reproducible).
+        serial CPU pass, and coarsen below Mantaflow's coarsest level (High Quality smoke and
+        all liquid; Classic smoke stays reproducible).
         face_weights (not in Mantaflow; not with phi): vec3 grid, weight w of the lower
         face per axis; solves div(w grad p) = div u and corrects u -= w grad p (the
         rhs stays the plain or fraction-weighted divergence). The matrix is rebuilt
@@ -1301,16 +1380,14 @@ class MGPressureSolver:
         if self._needs_build(flags, build_key):
             self._build(flags, pin_needed, bool(parallel_coarsening))
             self._key, self._wkey = build_key, wkey
-            self._graphs = {}
         elif wkey != self._wkey:
             self._build(flags, pin_needed, bool(parallel_coarsening), weights_only=True)
             self._wkey = wkey
-            self._graphs = {}
         pin = wp.vec3i(*self.pin) if self.pin is not None else wp.vec3i(-1, -1, -1)
         self.p = pressure
         key = (flags.ptr, vel.ptr, pressure.ptr, tuple(pin), self.frac is not None and self.frac.ptr,
                self.obvel is not None and self.obvel.ptr, self.divg is not None and self.divg.ptr,
-               self.curv is not None and (self.curv.ptr, self.phi.ptr))
+               self.curv is not None and (self.curv.ptr, self.phi.ptr), self.phi is not None and self.phi.ptr)
         self._run("prologue", lambda: self._prologue(flags, vel, pressure, pin), key)
         resnorm = 0.0
         it = 0

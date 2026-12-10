@@ -199,6 +199,16 @@ class Backend(ABC):
         """Largest velocity magnitude in cells per solver time unit, used by
         the adaptive timestep (Mantaflow `vel.getMax()` in adaptTimestep)."""
 
+    # ---- thin film (CODE-LIQ-032) ------------------------------------------------
+
+    def thin_film(self, shape: tuple[int, int], dx: float) -> Any:
+        """A 2D lubrication puddle solver on an nx x ny floor grid of cell size dx (m): an object
+        with set_height, height, set_disjoining, set_params, step(dt) -> stats, restore,
+        evaporate(depth) -> removed,
+        set_inflow(rate map) -> sum, add_inflow(dt), mass.
+        See backend/warp_thin_film.py for the model."""
+        raise NotImplementedError(f"{type(self).__name__} has no thin-film solver")
+
     # ---- domain ------------------------------------------------------------
 
     @abstractmethod
@@ -231,6 +241,24 @@ class Backend(ABC):
         Blender's obstacles_from_mesh; zero on the first call or if dt <= 0."""
 
     @abstractmethod
+    def rasterize_liquid_flow(self, surface: Any, t: float, min_corner, dx: float, band: float,
+                              front_c, front_r: float, phi_in: ScalarGrid, emission_in: ScalarGrid,
+                              density_in: ScalarGrid, heat_in: ScalarGrid, density: ScalarGrid,
+                              heat: ScalarGrid, flow_density: float, temperature: float,
+                              fuel_in: ScalarGrid | None = None, react_in: ScalarGrid | None = None,
+                              fuel: ScalarGrid | None = None, react: ScalarGrid | None = None,
+                              fuel_amount: float = 0.0, emit_fuel: bool = False,
+                              fuel_texture: dict | None = None, warmup=None) -> None:
+        """Liquid-surface flow (CODE-SOL-026), as `rasterize_mesh_flow` with emission 1 in the
+        cells of a layer `band` metres high on top of a liquid bake's surface: air cells with
+        liquid within band straight below. `surface` is a `liquid_source.LiquidSurface`, sampled
+        at scene time t (frames) in world space (gas cell centre = min_corner + (ijk + 0.5) dx).
+        front_r >= 0 keeps only cells within front_r metres of front_c horizontally.
+        warmup (seconds, front speed, seconds since ignition) or None: a cell lit `age` seconds ago
+        (the front's travel time to it, or the time since ignition) emits with strength
+        WARM_MIN + (1 - WARM_MIN) * min(1, age / seconds) instead of 1."""
+
+    @abstractmethod
     def rasterize_mesh_flow(self, mesh: Any, phi_in: ScalarGrid, emission_in: ScalarGrid,
                             density_in: ScalarGrid, heat_in: ScalarGrid,
                             density: ScalarGrid, heat: ScalarGrid,
@@ -239,7 +267,9 @@ class Backend(ABC):
                             plane_init: bool = False,
                             fuel_in: ScalarGrid | None = None, react_in: ScalarGrid | None = None,
                             fuel: ScalarGrid | None = None, react: ScalarGrid | None = None,
-                            fuel_amount: float = 0.0, emit_fuel: bool = False) -> None:
+                            fuel_amount: float = 0.0, emit_fuel: bool = False,
+                            fuel_texture: dict | None = None, ignite_core: float = 0.0,
+                            check: bool = False) -> bool | None:
         """Blender `emit_from_mesh` for an absolute-mode smoke flow, over the
         mesh bbox + 6 cells. Strength s (sample_mesh) = sqrt(1 - d/sd) from
         the nearest surface point within 1.732 cells (0 if sd = 0), max with
@@ -255,7 +285,18 @@ class Backend(ABC):
         fuel_in = max(fuel_in, ff). Then value = 1 - (1-s)^2; if fuel_in > FLT_EPSILON
         and value > react: f = ff/fuel_in, react_in = clamp(value*f + (1-f)*react,
         0, value) (for SMOKE flows too, with their fuel_amount). FIRE flows pass
-        flow_density 0."""
+        flow_density 0.
+        fuel_texture (CODE-GAS-051, fire grids only): dict octaves (> 0), seed, scale, offset,
+        w, low, high. Per cell, fuel_amount is multiplied by low + (high - low) v, v in [0, 1]:
+        a fractal sum of 4D Perlin noise at q = (cell centre index) * scale + offset and time w.
+        None: no texture (bit-identical to before).
+        ignite_core (CODE-ADD-043): > 0 applies the temperature only inside the ellipsoid at the
+        mesh's bounding-box centre with semi-axes ignite_core x the half sizes, where cells inside
+        the mesh (phi < 0) emit at strength 1 whatever volume_density is; elsewhere the flow emits
+        as temperature 0 (heat unchanged). 0: everywhere (bit-identical to before).
+        Not Blender (CODE-GAS-058): a mesh at most 2 cells wide that gives no cell a strength above 0
+        emits from the cell holding its bounding-box centre, at volume_density (1 if that is 0).
+        -> whether the flow emits anywhere; None if not looked at (large meshes without `check`)."""
 
     @abstractmethod
     def rasterize_mesh_obstacle(self, mesh: Any, phi_obs: ScalarGrid,
@@ -397,11 +438,21 @@ class Backend(ABC):
     # ---- fire, COMBUSTION model (not in Mantaflow) -------------------------
 
     @abstractmethod
+    def flame_spread(self, fuel: ScalarGrid, heat: ScalarGrid, tmp: ScalarGrid,
+                     ignition_temp: float, max_temp: float, speed_cells: float,
+                     dt_seconds: float) -> None:
+        """COMBUSTION Spread, after combust: each inner cell with fuel > 1e-3 and heat t below
+        ignition_temp, with a face neighbour at or above it, sets t += (max_temp - max(t, 0)) * a,
+        capped at ignition_temp, a = 1 - exp(-k dt_seconds), k = speed_cells * ln(max_temp /
+        (max_temp - ignition_temp)): a cold cell lights in 1 / speed_cells s. Reads heat, writes
+        tmp, then copies tmp into heat. Not Mantaflow."""
+
+    @abstractmethod
     def combust(self, fuel: ScalarGrid, density: ScalarGrid, heat: ScalarGrid,
                 expansion_div: ScalarGrid, burning_rate: float, ignition_temp: float,
                 max_temp: float, heat_release: float, flame_smoke: float, cooling: float,
                 cooling_radiative: float, expansion: float, dt: float,
-                dt_seconds: float) -> None:
+                dt_seconds: float, smoke_density: float = 0.0) -> None:
         """First cool all heat: heat /= 1 + dt_seconds * (cooling + cooling_radiative
         * (|heat|/max_temp)^3). Then burn fuel * (1 - exp(-burning_rate * dt)) (dt in
         solver units), adding 0.05 * flame_smoke per unit to density. All fuel burns at
@@ -411,7 +462,19 @@ class Backend(ABC):
         ignition_temp and above (a hard switch flickers and bands). Heat is raised by
         heat_release * r * burned (capped at max_temp); below the ramp fuel burns as
         smoke only. expansion_div = expansion * r * burned / dt (pass to solve_pressure
-        as divergence_grid); 0 in the outer layer."""
+        as divergence_grid); 0 in the outer layer. smoke_density S > 0 (burnt-gas smoke):
+        a cell whose density is below S also moves towards S by the fraction of its fuel
+        burned this step, (S - density) * r * burned / fuel. Not Mantaflow."""
+
+    @abstractmethod
+    def turbulence(self, flags: FlagGrid, vel: MACGrid, density: ScalarGrid, strength: float,
+                   size_cells: float, phase: float, octaves: int, edge: float = 0.0) -> None:
+        """Add fractal curl noise (Warp `curlnoise`, 4D with phase as time) to each fluid
+        face: strength * w(s) * sum_o 0.5^o n(p 2^o / size_cells)
+        / sqrt(sum_o 0.25^o), p the face position in cells. strength is per call (times dt).
+        s = clamp(face-averaged density, 0, 1); w(s) = (1 - edge) s + edge min(s / 0.02, 1)
+        (1 - s): edge 0 pushes thick smoke most, edge 1 thin edges most (CODE-GAS-054).
+        Not Mantaflow; a no-op at strength 0."""
 
     @abstractmethod
     def fire_forces(self, flags: FlagGrid, vel: MACGrid, heat: ScalarGrid, disturbance: float,
@@ -472,6 +535,12 @@ class Backend(ABC):
         component along the phi_obs gradient; the outer layer is left alone."""
 
     @abstractmethod
+    def set_inflow_feed(self, flags: FlagGrid, vel: MACGrid, invel: VectorGrid) -> None:
+        """CODE-LIQ-028: on faces between an OBSTACLE cell and an INFLOW cell, set the
+        normal velocity to the inflow cell's `invel` component (run after set_wall_bcs).
+        The obstacle face then feeds the inflow like a pipe instead of closing it."""
+
+    @abstractmethod
     def solve_pressure(self, flags: FlagGrid, vel: MACGrid,
                        pressure: ScalarGrid, accuracy: float = 1e-3,
                        max_iter_factor: float = 1.5,
@@ -484,8 +553,8 @@ class Backend(ABC):
                        parallel_coarsening: bool = False,
                        face_weights: MACGrid | None = None) -> PressureStats:
         """`parallel_coarsening` builds the multigrid hierarchy with a GPU rule instead
-        of Mantaflow's serial one: other iteration counts, same converged answer (High
-        Quality only). With `fractions` (from `update_fractions`), the matrix and the
+        of Mantaflow's serial one, and coarsens further: other iteration counts, same converged
+        answer (High Quality smoke, and every liquid). With `fractions` (from `update_fractions`), the matrix and the
         divergence are weighted by the face fractions, and `obvel` adds the
         (1 - fraction) obstacle-velocity flux (Mantaflow's second-order
         obstacle boundaries). Make `vel` divergence-free: divergence, multigrid-preconditioned CG
@@ -598,6 +667,12 @@ class Backend(ABC):
                           products: ScalarGrid, heat: ScalarGrid, dt_seconds: float) -> int:
         """Conservative finite-volume transport of rho, rho Y_F, rho Y_P with `vel`; rewrites
         heat from Y_P. -> number of RK2 substeps."""
+
+    @abstractmethod
+    def mixfrac_soot(self, state: Any, flags: FlagGrid, fuel: ScalarGrid, products: ScalarGrid,
+                     soot: ScalarGrid, dt_seconds: float) -> None:
+        """In place, after the soot grid's advection: form soot where fuel is hot, burn it off where there
+        is oxygen (warp_mixfrac._soot_kernel). Read by the candle material as VDB `soot`."""
 
     @abstractmethod
     def guide_blur(self, flags: FlagGrid, vel: MACGrid, radius: int = 5,
@@ -726,11 +801,12 @@ class Backend(ABC):
 
     @abstractmethod
     def particles(self, capacity: int, apic: bool = False, life: bool = False,
-                  toff: bool = False) -> Particles:
+                  toff: bool = False, col: bool = False) -> Particles:
         """Empty particle arrays that hold up to `capacity` particles (0 in use);
         apic=True adds the three affine rows per particle, life=True a
         lifetime per particle (secondary particles), toff=True an ST-FLIP time
-        offset per particle (0 for every new particle)."""
+        offset per particle (0 for every new particle), col=True a linear RGB colour per
+        particle (CODE-LIQ-030)."""
 
     @abstractmethod
     def particle_count(self, parts: Particles) -> int:
@@ -743,10 +819,12 @@ class Backend(ABC):
     @abstractmethod
     def set_particles(self, parts: Particles, pos: np.ndarray, vel: np.ndarray | None = None,
                       flag: np.ndarray | None = None, affine: np.ndarray | None = None,
-                      life: np.ndarray | None = None, toff: np.ndarray | None = None) -> None:
+                      life: np.ndarray | None = None, toff: np.ndarray | None = None,
+                      col: np.ndarray | None = None) -> None:
         """Replace the contents: pos (n, 3) in cell units, vel (n, 3), flag (n,)
         of `ParticleFlags` (default 0), affine (n, 3, 3) rows cx, cy, cz (APIC
-        particles only, default 0), life (n,) (life particles only, default 0).
+        particles only, default 0), life (n,) (life particles only, default 0), col (n, 3)
+        (col particles only, default white).
         n must not exceed the capacity."""
 
     @abstractmethod
@@ -764,6 +842,32 @@ class Backend(ABC):
 
     def get_particle_toff(self, parts: Particles) -> np.ndarray | None:
         """ST-FLIP time offsets (n,), or None for particles made without toff."""
+        raise NotImplementedError
+
+    def get_particle_colour(self, parts: Particles) -> np.ndarray | None:
+        """Colours (n, 3), or None for particles made without col."""
+        raise NotImplementedError
+
+    def take_flow_colour(self, phi_flow: ScalarGrid, phi_in: ScalarGrid, col_in: VectorGrid,
+                         colour) -> None:
+        """Call before join(phi_in, phi_flow): where phi_flow < phi_in, col_in takes `colour`
+        ((r, g, b), or a VectorGrid of per-cell colours)."""
+        raise NotImplementedError
+
+    def particle_colour_grid(self, parts: Particles, shape: Shape, dilate: int = 1,
+                             base: tuple | None = None, phi: ScalarGrid | None = None) -> tuple:
+        """(colour VectorGrid, known-mask ScalarGrid, backend total): the mean particle colour
+        per cell; with base = (colour premultiplied by weight, weight) and phi, liquid cells
+        without particles take base's colour; grown
+        `dilate` layers. Scratch; valid until the next call."""
+        raise NotImplementedError
+
+    def blur_colour_grid(self, grid: tuple, out: VectorGrid, amount: float) -> None:
+        """out = grid's colour moved `amount` of the way to the mean of the known neighbours."""
+        raise NotImplementedError
+
+    def diffuse_particle_colour(self, parts: Particles, grid: tuple, amount: float) -> None:
+        """Move each colour `amount` (0..1) of the way to the local mean in `grid`."""
         raise NotImplementedError
 
     @abstractmethod
@@ -851,9 +955,12 @@ class Backend(ABC):
         and cells with phi <= -1000 (invalid). Mantaflow `updateFromLevelset`."""
 
     @abstractmethod
-    def levelset_volume(self, phi: ScalarGrid, flags: FlagGrid, border: int = 1) -> float:
+    def levelset_volume(self, phi: ScalarGrid, flags: FlagGrid, border: int = 1,
+                        scale: int = 1) -> float:
         """Liquid volume in cells: sum of clip(0.5 - phi, 0, 1) over the interior, without
-        the `border` outer layers (2 for fractions' thicker walls) and OBSTACLE cells (not in Mantaflow; used by the volume correction)."""
+        the `border` outer layers (2 for fractions' thicker walls) and OBSTACLE cells (not in Mantaflow; used by the volume correction).
+        `scale` > 1: phi is a mesh grid `scale` times finer than flags with values in
+        simulation cells (LiquidSolver.surface); the result is still in simulation cells."""
 
     @abstractmethod
     def source_outflux(self, flags: FlagGrid, phi_in: ScalarGrid, vel: MACGrid, invel=None) -> float:
@@ -911,25 +1018,30 @@ class Backend(ABC):
     @abstractmethod
     def adjust_number(self, parts: Particles, vel: MACGrid, flags: FlagGrid, min_particles: int,
                       max_particles: int, phi: ScalarGrid, radius_factor: float = 1.0,
-                      narrow_band: float = -1.0, exclude: ScalarGrid | None = None) -> None:
+                      narrow_band: float = -1.0, exclude: ScalarGrid | None = None,
+                      surface_max: int = 0, colour_grid: tuple | None = None) -> None:
         """Delete particles outside the liquid, outside the band or in full
-        cells (except near the surface), seed new ones (flag NEW, velocity from
+        cells (near the surface only above surface_max; 0 = never, as Mantaflow), seed new ones (flag NEW, velocity from
         vel) in fluid cells with too few, and compact; may grow the capacity.
-        Seed positions follow Mantaflow's random stream exactly. Mantaflow `adjustNumber`."""
+        Seed positions follow Mantaflow's random stream exactly. Mantaflow `adjustNumber`.
+        Col particles: new ones take the local mean colour (`colour_grid`, from
+        particle_colour_grid before this call, or built here)."""
 
     # ---- liquid: substep pieces (v4) ------------------------------------------
 
     @abstractmethod
     def sample_levelset_with_particles(self, phi: ScalarGrid, flags: FlagGrid, parts: Particles,
                                        discretization: int, randomness: float,
-                                       vel_source: VectorGrid | None = None) -> None:
+                                       vel_source: VectorGrid | None = None,
+                                       colour_source: VectorGrid | None = None) -> None:
         """Add discretization^3 jittered particles (flag NEW) per non-obstacle
         cell with phi < 1.733, keeping those where the interpolated phi <= 0;
         clears NEW on the old ones first. Their velocity is 0, or `vel_source`
         (cell-centred) interpolated at their position (Blender's invel via
         pVel.setSource(isMAC=False)). Positions follow Mantaflow's random
         stream (restarted each call). May grow the capacity. Mantaflow
-        `sampleLevelsetWithParticles` (no reset/refill)."""
+        `sampleLevelsetWithParticles` (no reset/refill). Col particles take the colour of
+        their cell in `colour_source` (white without it)."""
 
     def release_scratch(self, *names: str) -> None:
         """Free scratch grids kept under these role names (initialisation-only grids). Default: nothing."""
@@ -990,6 +1102,14 @@ class Backend(ABC):
                            cfl_local: float = 1.0, max_sub: int = 64) -> Particles:
         """For output: a view of parts whose positions are moved by toff (to the frame
         time); vel and flag shared, valid until the next call. parts itself without toff."""
+        raise NotImplementedError
+
+    def relax_particles(self, parts: Particles, index: ParticleIndex, flags: FlagGrid,
+                        phi: ScalarGrid, radius: float = 0.5, strength: float = 0.5,
+                        max_step: float = 0.2, surface: float = 1.0) -> None:
+        """Push particles apart from neighbours closer than radius (cells), towards uniform
+        spacing; no outward move within `surface` cells of the free surface, none into
+        obstacle cells. Not in Mantaflow (CODE-LIQ-025)."""
         raise NotImplementedError
 
     @abstractmethod

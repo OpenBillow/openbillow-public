@@ -15,6 +15,7 @@ import numpy as np
 from .openbillow.bakefile import STATIC_TOL, write_bake
 from .openbillow.forcefields import TYPES as FIELD_TYPES, EffectorWeights, ForceField
 from .openbillow.liquid import LiquidFlow, LiquidSettings
+from .openbillow.thin_film import FilmSettings, FilmSource, film_shape
 from .openbillow.meshes import wick_hrrpua, wick_meshes
 from .openbillow.solver import ANIM_GAS, ANIM_LIQUID, _COORD, DomainSettings, MeshFlow, MeshGuide, MeshObstacle
 
@@ -26,6 +27,13 @@ _BORDERS = (("use_collision_border_left", "x"), ("use_collision_border_right", "
 class ExportError(Exception):
     """A scene that v1 can't bake; the message is for the user."""
 
+
+def _fuel_look(ds):
+    """The domain's Fuel look (props.fuel_look) or None: only for fire models with Kelvin temperature."""
+    if ds.fuel_look == "NONE" or ds.fire_model not in ("COMBUSTION", "FLAME_FRONT", "DIFFUSION"):
+        return None
+    return ds.fuel_look
+
 def domain_kw(scene, ds) -> dict:
     """DomainSettings fields from Blender-named domain settings `ds`
     (min_corner/size come from the domain mesh, see `export_bake`)."""
@@ -36,11 +44,19 @@ def domain_kw(scene, ds) -> dict:
     g = tuple(float(x) * ds.effector_weights.gravity for x in g)
     if ds.use_2d and ds.use_noise:
         raise ExportError("2D domains do not support High Resolution (noise)")
+    if ds.use_ink and (ds.use_2d or ds.use_noise):
+        raise ExportError("Ink needs a 3D domain without High Resolution")
     return dict(resolution_max=ds.resolution_max, dimensions=2 if ds.use_2d else 3,
                 fps=scene.render.fps / scene.render.fps_base, render_fps=int(scene.render.fps),
                 time_scale=ds.time_scale, cfl=ds.cfl_condition,
                 timesteps_min=ds.timesteps_min, timesteps_max=ds.timesteps_max,
-                gravity=g, alpha=ds.alpha, beta=ds.beta, vorticity=ds.vorticity,
+                gravity=g, alpha=ds.alpha, beta=ds.beta, real_units=ds.real_units, vorticity=ds.vorticity,
+                turbulence=ds.turbulence, turbulence_size=ds.turbulence_size,
+                turbulence_speed=ds.turbulence_speed, turbulence_octaves=ds.turbulence_octaves,
+                turbulence_edge=ds.turbulence_edge,
+                use_ink=ds.use_ink, ink_sampling=ds.ink_sampling, ink_upres=ds.ink_upres,
+                ink_viscosity=ds.ink_viscosity, ink_irregularity=ds.ink_irregularity,
+                ink_irregularity_size=ds.ink_irregularity_size,
                 dissolve=ds.use_dissolve_smoke, dissolve_speed=ds.dissolve_speed,
                 dissolve_log=ds.use_dissolve_smoke_log,
                 burning_rate=ds.burning_rate, flame_smoke=ds.flame_smoke,
@@ -48,6 +64,8 @@ def domain_kw(scene, ds) -> dict:
                 flame_max_temp=ds.flame_max_temp, fire_model=ds.fire_model, quality=ds.quality,
                 heat_release=ds.heat_release, cooling=ds.cooling,
                 cooling_radiative=ds.cooling_radiative, expansion=ds.expansion,
+                flame_spread=ds.flame_spread, flame_smoke_density=ds.flame_smoke_density,
+                reaction_shell=ds.reaction_shell if _fuel_look(ds) else 0,
                 flame_kelvin=ds.flame_kelvin, ambient_kelvin=ds.ambient_kelvin,
                 flame_speed=ds.flame_speed, fuel_kelvin=ds.fuel_kelvin, flame_inject=ds.flame_inject,
                 use_viscosity=ds.use_air_viscosity,
@@ -143,17 +161,19 @@ def liquid_domain_kw(scene, ds) -> dict:
         raise ExportError("2D domains are gas only for now")
     kw = domain_kw(scene, ds)
     keep = ("resolution_max", "fps", "time_scale", "cfl", "timesteps_min", "timesteps_max",
-            "gravity", "outflow", "quality", *guide_domain_kw(ds))
+            "gravity", "outflow", "quality", "real_units", *guide_domain_kw(ds))
     return {**{k: kw[k] for k in keep}, "use_apic": ds.use_apic == "APIC", "flip_ratio": ds.flip_ratio,
             "particle_number": ds.particle_number, "particle_min": ds.particle_minimum,
             "particle_max": ds.particle_maximum, "particle_radius": ds.particle_radius,
             "particle_band_width": ds.particle_band_width,
-            "particle_randomness": ds.particle_randomness,
+            "particle_randomness": ds.particle_randomness, "particle_relax": ds.particle_relax,
             "delete_in_obstacle": ds.use_delete_in_obstacle, "output_particles": ds.output_particles,
+            "use_colour": ds.use_liquid_colour, "colour_diffusion": ds.liquid_colour_diffusion,
             "flip_wall_fix": ds.flip_wall_fix, "robust_collisions": ds.robust_collisions,
             "collision_margin": ds.collision_margin, "volume_correction": ds.volume_correction,
             "volume_correction_rate": ds.volume_correction_rate,
-            "use_viscosity": ds.use_viscosity, "viscosity_value": ds.viscosity_value,
+            "use_viscosity": ds.use_viscosity,
+            "viscosity_value": ds.viscosity_kinematic if ds.real_units else ds.viscosity_value,
             "use_diffusion": ds.use_diffusion, "viscosity_base": ds.viscosity_base,
             "viscosity_first": ds.viscosity_first,
             "viscosity_exponent": ds.viscosity_exponent, "surface_tension": ds.surface_tension,
@@ -175,13 +195,33 @@ def liquid_domain_kw(scene, ds) -> dict:
             # ST-FLIP (plan/solver.md): our narrow band, and its own CFL in place of the domain's
             **({"st_flip": True, "st_narrow_band": True, "cfl": ds.st_cfl} if ds.use_st_flip else {})}
 
+def film_domain_kw(scene, ds) -> dict:
+    """FilmSettings fields from the domain (CODE-LIQ-032); shape and origin come from the domain
+    box in `export_bake`. Gravity is the downward part of the scene's (or domain's) gravity."""
+    g = domain_kw(scene, ds)["gravity"]
+    return dict(dx=ds.film_cell_size, fps=scene.render.fps / scene.render.fps_base / ds.time_scale,
+                density=ds.film_density, viscosity=ds.film_viscosity,
+                surface_tension=ds.film_surface_tension, contact_angle=ds.film_contact_angle,
+                gravity=max(0.0, -float(g[2])), roughness=ds.film_roughness,
+                roughness_scale=ds.film_roughness_scale, seed=ds.film_seed, evaporation=ds.film_evaporation)
+
+
+def film_flow_kw(fs) -> dict:
+    if fs.behavior not in ("GEOMETRY", "INFLOW"):
+        raise ExportError("Thin Film takes Liquid and Inflow flows only (no Outflow)")
+    return dict(behavior=fs.behavior, rate=fs.film_rate * 1e-3,
+                emit_start=fs.emit_start if fs.use_emit_range else 0,
+                emit_end=fs.emit_end if fs.use_emit_range else 0)
+
+
 def liquid_flow_kw(fs) -> dict:
     return dict(behavior=fs.behavior, surface_distance=fs.liquid_surface_distance,
                 plane_init=fs.use_plane_init, use_initial_velocity=fs.use_initial_velocity,
                 velocity_factor=fs.velocity_factor, velocity_normal=fs.velocity_normal,
                 velocity_coord=tuple(float(x) for x in fs.velocity_coord),
                 emit_start=fs.emit_start if fs.use_emit_range else 0,
-                emit_end=fs.emit_end if fs.use_emit_range else 0)
+                emit_end=fs.emit_end if fs.use_emit_range else 0,
+                colour=tuple(float(c) for c in fs.liquid_colour))
 
 def flow_kw(fs) -> dict:
     return dict(density=fs.density, temperature=fs.temperature,
@@ -191,7 +231,23 @@ def flow_kw(fs) -> dict:
                 velocity_normal=fs.velocity_normal,
                 velocity_coord=tuple(float(x) for x in fs.velocity_coord),
                 emit_start=fs.emit_start if fs.use_emit_range else 0,
-                emit_end=fs.emit_end if fs.use_emit_range else 0, **wick_kw(fs))
+                emit_end=fs.emit_end if fs.use_emit_range else 0,
+                fuel_noise=fs.fuel_noise and fs.flow_type != "SMOKE", fuel_noise_size=fs.fuel_noise_size,
+                fuel_noise_detail=fs.fuel_noise_detail, fuel_noise_min=fs.fuel_noise_min,
+                fuel_noise_max=max(fs.fuel_noise_max, fs.fuel_noise_min), fuel_noise_speed=fs.fuel_noise_speed,
+                ignite_core=fs.ignite_core if fs.flow_type != "SMOKE" else 0.0,
+                ink_colour=fs.ink_colour_id,
+                **liquid_source_kw(fs), **wick_kw(fs))
+
+def liquid_source_kw(fs) -> dict:
+    """CODE-SOL-026: the liquid bake folder a fire flow burns on, or {} (the mesh emits)."""
+    ob = fs.liquid_source
+    if ob is None or fs.flow_type == "SMOKE":
+        return {}
+    from . import ops  # lazy: ops imports this module
+    return dict(liquid_source=ops.bake_folder(ob), liquid_band=fs.liquid_band, ignite_frame=fs.ignite_frame,
+                ignite_radius=fs.ignite_radius, ignite_speed=fs.ignite_speed,
+                ignite_warmup=fs.ignite_warmup)
 
 def wick_kw(fs) -> dict:
     """{"wick": ...} for a Candle Wick flow (CODE-ADD-034), else {}. `export_bake` pops it."""
@@ -279,12 +335,14 @@ def export_bake(folder: str, scene, domain, flows, obstacles, domain_settings: d
                 frame_start: int | None = None, frame_end: int | None = None,
                 samples_per_frame: int = 4, liquid: bool = False,
                 fields=(), weights: EffectorWeights | None = None,
-                guides=()) -> DomainSettings | LiquidSettings:
+                guides=(), film: bool = False) -> DomainSettings | LiquidSettings | FilmSettings:
     """Write `folder`/bake.json + objects.npz.
 
     flows / obstacles / guides: lists of (object, settings dict) with MeshFlow /
     MeshObstacle / MeshGuide field names (`flow_kw` / `obstacle_kw` / `guide_kw`). domain_settings:
     DomainSettings fields (LiquidSettings and `liquid_flow_kw` if `liquid`) except min_corner/size/flows/obstacles (`domain_kw`).
+    film: a thin film (`film_domain_kw`, `film_flow_kw`); the floor is the domain box's bottom
+    face, obstacles, guides and fields must be empty.
     fields: force field objects (`field_kw(ob.field)`), their matrices sampled like the others;
     weights: `weights_kw`.
     Meshes and the domain box are taken at frame_start; world matrices are
@@ -312,8 +370,7 @@ def export_bake(folder: str, scene, domain, flows, obstacles, domain_settings: d
         mats = np.empty((len(objs), len(times), 4, 4), np.float64)
         moving = [i for i, ob in enumerate(objs) if may_move(ob)]
         # keyframed gas flow strength (CODE-ADD-036): sampled with the matrices
-        names = ANIM_LIQUID if liquid else ANIM_GAS
-        names = names + _COORD
+        names = ("film_rate",) if film else (ANIM_LIQUID if liquid else ANIM_GAS) + _COORD
         keyed = [i for i in range(len(flows)) if _is_animated(objs[i])]
         anim = {i: np.empty((len(times), len(names))) for i in keyed}
         for i, ob in enumerate(objs):
@@ -342,7 +399,8 @@ def export_bake(folder: str, scene, domain, flows, obstacles, domain_settings: d
     made, wick_bases = [], []
     nf, no = len(flows), len(flows) + len(obstacles)
     for i, (ob, kw) in enumerate(meshed):
-        cls = (LiquidFlow if liquid else MeshFlow) if i < nf else MeshObstacle if i < no else MeshGuide
+        cls = ((FilmSource if film else LiquidFlow if liquid else MeshFlow) if i < nf
+               else MeshObstacle if i < no else MeshGuide)
         (v, t), m = meshes[i], mats[i]
         kw = dict(kw)
         wick = kw.pop("wick", None)
@@ -356,6 +414,8 @@ def export_bake(folder: str, scene, domain, flows, obstacles, domain_settings: d
         if i in anim:  # only the properties that actually change
             a = anim[i]
             vary = {n: a[:, j].copy() for j, n in enumerate(names) if np.ptp(a[:, j]) > 1e-9}
+            if "film_rate" in vary:  # litres per second -> FilmSource.rate m^3/s
+                vary = {"rate": vary.pop("film_rate") * 1e-3}
             if vary:
                 kw.update(anim=vary, anim_times=times.copy())
         made.append(cls(v, t, m[0], None, **kw) if static else cls(v, t, m, times.copy(), **kw))
@@ -371,6 +431,11 @@ def export_bake(folder: str, scene, domain, flows, obstacles, domain_settings: d
             made_fields.append(ForceField(**kw, matrix=m[0]))
         else:
             made_fields.append(ForceField(**kw, matrix=m, frames=times.copy()))
+    if film:
+        settings = FilmSettings(**domain_settings, shape=film_shape(size, domain_settings["dx"]),
+                                origin=min_corner, frame_start=fs, sources=made[:nf])
+        write_bake(folder, settings, fs, fe, [ob.name for ob, _ in flows])
+        return settings
     rate = None if liquid else _wick_rate(flows, domain_settings.get("fire_model"))
     if rate is not None:
         domain_settings = dict(domain_settings, diffusion_hrrpua=rate)

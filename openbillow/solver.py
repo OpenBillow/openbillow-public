@@ -24,6 +24,8 @@ from .backend.base import Flags, Vec3
 from .forcefields import EffectorWeights, ForceField, interp_matrix
 from .meshes import mesh_area
 from .guiding import make_guiding
+from .liquid_source import LiquidSurface
+from .liquid_source import bytes_on_device as liquid_source_bytes
 from .meshes import cube, uv_sphere
 
 DT_DEFAULT = 0.1      # fluid.cc: frame length is 0.1 solver units at 25 fps
@@ -31,6 +33,14 @@ FLT_EPSILON = 1.1920929e-07
 VECTOR_EPSILON = 1e-6
 SQRT3 = 1.732         # fluid.cc sample_mesh: nearest-surface search distance, cells
 
+
+
+def _box_blur(a: np.ndarray, h: int, axis: int) -> np.ndarray:
+    """Mean over 2h + 1 cells along one axis (zero outside), by a running sum: total preserved inside."""
+    a = np.moveaxis(a, axis, 0)
+    c = np.cumsum(np.pad(a, [(h + 1, h)] + [(0, 0)] * (a.ndim - 1)), axis=0, dtype=np.float64)
+    out = (c[2 * h + 1:] - c[:-2 * h - 1]) / (2 * h + 1)
+    return np.moveaxis(out.astype(a.dtype), 0, axis)
 
 class SimulationDiverged(RuntimeError):
     """The state went to NaN or infinity in `frame` (the frame being computed)."""
@@ -86,6 +96,26 @@ class MeshFlow(MeshObject):
     volume_density: float = 0.0     # emission inside the mesh (Blender "Volume Emission")
     plane_init: bool = False        # Blender "Is Planar"
     fuel_amount: float = 1.0        # Blender "Flame Rate"
+    fuel_noise: bool = False        # fuel texture (CODE-GAS-051): Flame Rate times a noise in [min, max]
+    fuel_noise_size: float = 0.25   # m, size of the noise features
+    fuel_noise_detail: int = 2      # extra octaves (0: one)
+    fuel_noise_min: float = 0.0     # multiplier of Flame Rate where the noise is lowest
+    fuel_noise_max: float = 2.0     # and where it is highest (mean about (min + max) / 2)
+    fuel_noise_speed: float = 0.5   # how fast the pattern changes, per second (0: frozen)
+    ignite_core: float = 0.0        # CODE-ADD-043: only a core (this fraction of the bbox half size) is heated
+    ink_colour: int = 0             # CODE-GAS-056: ink colour id 0..7 (own grid `ink_<id>` in the VDB)
+    # CODE-SOL-026 liquid-surface fuel: a liquid bake folder; the flow then emits in a band liquid_band (m)
+    # above that bake's surface where liquid lies below, from ignite_frame on (0: from the start), inside a
+    # radius ignite_radius + ignite_speed x seconds around the object's origin (both 0: the whole pool).
+    # The flow's mesh is not used then.
+    liquid_source: str = ""
+    liquid_band: float = 0.05
+    ignite_frame: int = 0
+    ignite_radius: float = 0.0
+    ignite_speed: float = 0.0
+    # Warm-up: a newly lit part of the pool burns weakly (WARM_MIN of the fuel) and reaches full
+    # strength ignite_warmup seconds after the front passed it, as a real pool heats up (0: at once).
+    ignite_warmup: float = 0.0
     emit_start: int = 0             # emits while emit_start <= frame <= emit_end (emit_end 0: always);
     emit_end: int = 0               # a short range = burst/explosion
     use_initial_velocity: bool = False  # Blender "Initial Velocity": the emission shell pushes the gas
@@ -95,7 +125,7 @@ class MeshFlow(MeshObject):
 ANIM_GAS = ("density", "temperature", "fuel_amount", "velocity_factor", "velocity_normal")
 ANIM_LIQUID = ("velocity_factor", "velocity_normal")
 _COORD = tuple(f"velocity_coord_{i}" for i in range(3))
-ANIM_FIELDS = ANIM_GAS + _COORD  # everything a flow can key, in storage order
+ANIM_FIELDS = ANIM_GAS + _COORD + ("rate",)  # everything a flow can key, in storage order (rate: thin film)
 
 
 @dataclass
@@ -209,7 +239,17 @@ class DomainSettings(GuideSettings):
     gravity: Vec3 = (0.0, 0.0, -9.81)     # scene gravity, m/s^2
     alpha: float = 1.0                    # density buoyancy
     beta: float = 1.0                     # heat buoyancy
+    # CODE-SOL-024: alpha/beta are multiples of gravity per unit density/heat, whatever the
+    # domain size. Off (Blender): divided by the domain size in metres, so one setting rises
+    # relatively slower in a bigger domain. Equal on a 1 m domain.
+    real_units: bool = False
     vorticity: float = 0.0
+    # Turbulence (not Mantaflow): curl-noise push where there is smoke, for large eddies.
+    turbulence: float = 0.0               # m/s^2, 0 = off
+    turbulence_size: float = 0.4          # m, eddy size of the first octave
+    turbulence_speed: float = 1.0         # how fast the pattern evolves (noise time per second)
+    turbulence_octaves: int = 2
+    turbulence_edge: float = 0.0          # 0 = push grows with smoke, 1 = strongest at thin edges
     dissolve: bool = False
     dissolve_speed: int = 5
     dissolve_log: bool = True
@@ -227,6 +267,12 @@ class DomainSettings(GuideSettings):
     heat_release: float = 12.0         # heat per unit of fuel burned (capped at flame_max_temp)
     cooling: float = 12.0              # 1/s, linear part
     cooling_radiative: float = 20.0    # 1/s at flame_max_temp, grows as (T/Tmax)^3
+    flame_spread: float = 0.0          # m/s, flame front speed into unlit fuel (0 = off)
+    flame_smoke_density: float = 0.0   # COMBUSTION: smoke density burnt gas tends to (0 = off)
+    # Fire: write a `reaction` grid for the chemiluminescent (blue) flame channel: |grad fuel| in fuel per
+    # cell, by central difference over +-reaction_shell cells (the sheet is ~2 x reaction_shell cells thick),
+    # only where heat reaches flame_ignition. This is the thin sheet where fuel meets hot air and burns. 0: off.
+    reaction_shell: int = 0
     expansion: float = 0.1             # gas volume added per unit of fuel burned (>1 balloons)
     flame_kelvin: float = 1800.0       # VDB temperature (K) at flame_max_temp
     ambient_kelvin: float = 293.0      # VDB temperature (K) at heat 0
@@ -279,6 +325,17 @@ class DomainSettings(GuideSettings):
     noise_strength: float = 1.0
     noise_pos_scale: float = 2.0
     noise_time_anim: float = 0.1
+    # Ink (CODE-GAS-055, ours, not Mantaflow; Warp only, 3D, smoke flows only, no noise): the
+    # density is carried by marker particles seeded where the flows emit, moved through the
+    # velocity and splatted back each substep, so ink keeps thin threads that grid advection blurs.
+    # Dissolve does not apply. Negative alpha makes the ink sink.
+    use_ink: bool = False
+    ink_sampling: int = 6               # particles per axis per cell at density 1 (6: 216 a cell)
+    ink_upres: int = 2                  # VDB density grid, times finer than the simulation
+    ink_viscosity: float = 1e-6         # m^2/s kinematic viscosity of the liquid (water); 0 = off
+    ink_irregularity: float = 0.0       # m/s, still-water stir at the start; breaks the ring into fingers
+    ink_irregularity_size: float = 0.0012  # m, size of the stir's eddies
+    ink_outflow: bool = True            # CODE-GAS-057: ink leaves through open sides (False: piles up there, as before schema 48)
     flows: list[MeshFlow] = field(default_factory=list)
     obstacles: list[MeshObstacle] = field(default_factory=list)
     guides: list[MeshGuide] = field(default_factory=list)
@@ -304,7 +361,11 @@ class DomainSettings(GuideSettings):
                 "mixture_fraction": self.fire_model == "DIFFUSION",
                 "gas_viscosity": self.fire_model in ("FLAME_FRONT", "DIFFUSION") and self.use_viscosity,
                 "high_quality": self.quality == "HIGH",
-                "initial_velocity": any(f.use_initial_velocity for f in self.flows)}
+                "initial_velocity": any(f.use_initial_velocity for f in self.flows),
+                "ink": (int(self.ink_sampling), int(self.ink_upres), 1 + max([int(f.ink_colour) for f in self.flows] + [0]))
+                if self.use_ink else None,
+                "liquid_source_bytes": sum(liquid_source_bytes(f.liquid_source)
+                                           for f in self.flows if f.liquid_source)}
 
 
 @dataclass
@@ -439,8 +500,9 @@ class SmokeSolver(_FrameStepper):
         self.domain_size, self.dx, self.shape, self.frame_length = u.domain_size, u.dx, u.shape, u.frame_length
         self.frame_length_unscaled = self.frame_length / s.time_scale
         self.vel_scale, self.scale_acc, self.gravity = u.vel_scale, u.scale_acc, u.gravity
-        self.buoy_dens = s.alpha / self.domain_size
-        self.buoy_heat = s.beta / self.domain_size
+        buoy_len = 1.0 if s.real_units else self.domain_size
+        self.buoy_dens = s.alpha / buoy_len
+        self.buoy_heat = s.beta / buoy_len
         self.domain_closed = s.outflow == ""
         self.dt_min, self.dt_max = u.dt_min, u.dt_max
 
@@ -481,7 +543,9 @@ class SmokeSolver(_FrameStepper):
         self.ideal_gas = self.flame_front or self.diffusion
         self.combustion = self.fire and s.fire_model in ("COMBUSTION", "FLAME_FRONT", "DIFFUSION")
         self.expansion_div = b.scalar_grid(sh) if self.combustion else None
-        self.phi_flame = self.mixfrac = None
+        self.spread_tmp = (b.scalar_grid(sh) if self.combustion and s.fire_model == "COMBUSTION"
+                           and s.flame_spread > 0.0 else None)
+        self.phi_flame = self.mixfrac = self.soot = None
         if self.ideal_gas:
             if self.dim2:
                 raise ValueError(f"fire_model {s.fire_model} is 3D only")
@@ -495,6 +559,7 @@ class SmokeSolver(_FrameStepper):
                 heat_of_combustion=s.diffusion_heat_of_combustion * 1e6,
                 air_fuel_ratio=s.diffusion_air_fuel_ratio, radiative_fraction=s.diffusion_radiative_fraction,
                 soot_yield=s.diffusion_soot_yield)
+            self.soot = b.scalar_grid(sh)  # luminous soot (VDB `soot`, the candle material's glow)
         if self.flame_front:
             self.phi_flame = b.scalar_grid(sh, 6.0)  # fuel core < 0, cells; +-6 band
             self.flame_speed_c = s.flame_speed * self.vel_scale
@@ -509,7 +574,10 @@ class SmokeSolver(_FrameStepper):
         self._flow_meshes = [b.create_mesh(f.verts, f.tris) for f in s.flows]
         # DIFFUSION releases diffusion_hrrpua per m^2 of these (static flows: fixed).
         self._flow_areas = [None if f.animated else mesh_area(f.verts, f.tris, f.matrix_at(1.0)) for f in s.flows]
+        # CODE-SOL-026: flows burning on a liquid bake's surface (None: the mesh emits)
+        self._liquid_surfaces = [LiquidSurface(b, f.liquid_source) if f.liquid_source else None for f in s.flows]
         self._emit_area = 0.0
+        self.flow_emitted = {}  # flow number -> has it given off anything yet (CODE-GAS-058)
         for f, m in zip(s.flows, self._flow_meshes):
             if not f.animated:
                 b.set_mesh_transform(m, self.world_to_cell @ f.matrix_at(1.0))
@@ -548,10 +616,37 @@ class SmokeSolver(_FrameStepper):
         self.time_last_substep = np.float32(0.0)
 
         self.noise = NoisePass(self) if s.use_noise else None
+        self.ink = None
+        if s.use_ink:
+            if self.dim2 or s.use_noise or self.fire or not hasattr(b, "device"):
+                raise ValueError("ink needs a 3D domain, the Warp backend, smoke flows only and no noise")
+            from .backend.warp_ink import InkParticles
+            self.ink = InkParticles(b.device, sh, s.ink_sampling, s.ink_upres,
+                                    1 + max([int(f.ink_colour) for f in s.flows] + [0]),
+                                    s.outflow if s.ink_outflow else "")
+            self._ink_before = b.scalar_grid(sh) if self.ink.colours > 1 else None
+            if s.ink_irregularity > 0.0:
+                self._stir(s.ink_irregularity, s.ink_irregularity_size)
         self.guiding = None
         if s.use_guide:
             self.guiding = make_guiding(b, sh, s, self.world_to_cell, self.frame_length,
                                         frame_start, self.dim2)
+
+    def _stir(self, speed: float, size: float) -> None:
+        """Ink: smooth random velocity (standard deviation `speed` m/s, eddies about `size` m) in
+        the still water before the first frame. A perfectly round drop stays one smooth ring; this
+        lets it break into lobes and fingers. Fixed seed, so every bake starts the same."""
+        r = size / self.dx  # three box passes of half-width h: variance h (h + 1) cells^2
+        h = max(1, int(round((-1.0 + (1.0 + 4.0 * r * r) ** 0.5) / 2.0)))
+        rng = np.random.default_rng(55)
+        v = self.b.to_numpy(self.vel)
+        for k in range(3):
+            nz = rng.standard_normal(self.shape).astype(np.float32)
+            for _ in range(3):
+                for ax in range(3):
+                    nz = _box_blur(nz, h, ax)
+            v[..., k] += speed * self.vel_scale * nz / max(float(nz.std()), 1e-12)
+        self.b.from_numpy(self.vel, v)
 
     # ---- time stepping -----------------------------------------------------
 
@@ -594,6 +689,24 @@ class SmokeSolver(_FrameStepper):
         h[cold] = 0.0
         return h
 
+    def output_reaction(self) -> np.ndarray:
+        """VDB `reaction` (reaction_shell > 0): the burning sheet at the edge of the fuel. |grad fuel| as the
+        change of fuel per cell (central differences), weighted 0..1 by heat from 0.75 to 1 x flame_ignition
+        (cold fuel gives no light); then, for reaction_shell n > 1, box-blurred over 2n - 1 cells per axis,
+        which widens the sheet and keeps its total (the light it gives)."""
+        n = int(self.s.reaction_shell)
+        f = self.output(self.fuel)
+        g2 = np.zeros_like(f)
+        for ax in range(3):
+            if f.shape[ax] > 1:
+                g2 += np.gradient(f, axis=ax) ** 2
+        ign = self.s.flame_ignition
+        r = np.sqrt(g2) * np.clip((self.output(self.heat) - 0.75 * ign) / (0.25 * ign), 0.0, 1.0)
+        for ax in range(3):
+            if n > 1 and r.shape[ax] > 1:
+                r = _box_blur(r, n - 1, ax)
+        return r.astype(np.float32, copy=False)
+
     def guide_velocity(self, clip: float = 1e-6) -> np.ndarray:
         """MAC velocity for child domains (guide source DOMAIN): what Blender's
         data cache holds, i.e. clipped to cells with density > clip (its
@@ -624,15 +737,18 @@ class SmokeSolver(_FrameStepper):
             st["phi_flame"] = b.to_numpy(self.phi_flame)
         if self.diffusion:  # fuel and react hold Y_F and Y_P; sig is the transported density
             st["mixfrac_sig"] = b.to_numpy(self.mixfrac.sig)
+            st["soot"] = b.to_numpy(self.soot)
         if self.noise:
             st.update(self.noise.save_state())
+        if self.ink:
+            st.update(self.ink.save_state())
         return st
 
     def load_state(self, st) -> None:
         b = self.b
         for k in (("vel", "density", "heat") + (("fuel", "react") if self.fire else ())
                   + (("phi_flame",) if self.flame_front else ())
-                  + (("mixfrac_sig",) if self.diffusion else ())):
+                  + (("mixfrac_sig", "soot") if self.diffusion else ())):
             if k not in st:
                 raise ValueError(f"checkpoint has no {k} (baked with another fire model?)")
             if tuple(st[k].shape[:3]) != self.shape:
@@ -649,6 +765,10 @@ class SmokeSolver(_FrameStepper):
             b.update_flame(self.react, self.flame)
         if self.noise:
             self.noise.load_state(st)
+        if self.ink:
+            if "ink_pos" not in st:
+                raise ValueError("checkpoint has no ink particles (baked without ink?)")
+            self.ink.load_state(st)
         # Re-prime the moving obstacles' previous positions at the last
         # substep's evaluation time (the end of the saved frame), so the first
         # substep after a resume gets the same velocity as an unbroken bake.
@@ -676,27 +796,68 @@ class SmokeSolver(_FrameStepper):
             b.copy(self.fuel_in, self.fuel)
             b.copy(self.react_in, self.react)
         self._emit_area = 0.0
+        if self.ink and self.ink.colours > 1:
+            self.ink.start_colours()
         if self.invel is not None:
             b.fill(self.invel, (0.0, 0.0, 0.0))
-        for f, m, a in zip(self.s.flows, self._flow_meshes, self._flow_areas):
+        for n, (f, m, a) in enumerate(zip(self.s.flows, self._flow_meshes, self._flow_areas)):
             if f.emit_end and not (f.emit_start - 1 < t <= f.emit_end):
+                continue
+            if self._liquid_surfaces[n] is not None:
+                self._rasterize_liquid_flow(n, f, t)
                 continue
             if f.animated:  # dt: mesh velocity for the Source factor of an initial velocity
                 b.set_mesh_transform(m, self.world_to_cell @ f.matrix_at(t), dt)
                 if self.diffusion:
                     a = mesh_area(f.verts, f.tris, f.matrix_at(t))
             self._emit_area += a or 0.0
-            b.rasterize_mesh_flow(m, self.phi_in, self.emission_in, self.density_in,
-                                  self.heat_in, self.density, self.heat,
-                                  0.0 if f.flow_type == "FIRE" else f.value("density", t),
-                                  f.value("temperature", t), f.surface_distance, f.volume_density,
-                                  f.plane_init, self.fuel_in, self.react_in, self.fuel,
-                                  self.react, f.value("fuel_amount", t), f.flow_type != "SMOKE")
+            if self.ink and self.ink.colours > 1 and f.ink_colour:
+                b.copy(self._ink_before, self.density_in)
+            hit = b.rasterize_mesh_flow(m, self.phi_in, self.emission_in, self.density_in,
+                                        self.heat_in, self.density, self.heat,
+                                        0.0 if f.flow_type == "FIRE" else f.value("density", t),
+                                        f.value("temperature", t), f.surface_distance, f.volume_density,
+                                        f.plane_init, self.fuel_in, self.react_in, self.fuel,
+                                        self.react, f.value("fuel_amount", t), f.flow_type != "SMOKE",
+                                        self._fuel_texture(f, n, t), f.ignite_core,
+                                        check=not self.flow_emitted.get(n, False))
+            self.flow_emitted[n] = self.flow_emitted.get(n, False) or bool(hit)
+            if self.ink and self.ink.colours > 1 and f.ink_colour:
+                self.ink.mark(self._ink_before, self.density_in, f.ink_colour)
             if f.use_initial_velocity:
                 # sample_mesh: velocity only where the surface emission is nonzero (Blender's gas rule)
                 b.rasterize_flow_velocity(m, self.invel, min(SQRT3, f.surface_distance),
                                           f.value("velocity_normal", t), f.value("velocity_factor", t),
                                           tuple(v * self.vel_scale for v in f.vec("velocity_coord", t)))
+
+    def _rasterize_liquid_flow(self, n: int, f: MeshFlow, t: float) -> None:
+        """CODE-SOL-026: flow n burns on its liquid bake's surface. Nothing before ignite_frame;
+        then, with an ignite radius or speed, only inside the growing circle around the object's
+        origin. The band is at least one gas cell, so a thin puddle still reaches a cell centre."""
+        if f.ignite_frame and t <= f.ignite_frame - 1:
+            return
+        front_r = -1.0
+        lit_s = max(0.0, t - max(f.ignite_frame - 1, 0)) / self.s.fps  # seconds since ignition
+        if f.ignite_radius > 0.0 or f.ignite_speed > 0.0:
+            front_r = f.ignite_radius + f.ignite_speed * lit_s
+        self.b.rasterize_liquid_flow(
+            self._liquid_surfaces[n], t, self.s.min_corner, self.dx, max(f.liquid_band, self.dx),
+            f.matrix_at(t)[:3, 3], front_r, self.phi_in, self.emission_in, self.density_in, self.heat_in,
+            self.density, self.heat, 0.0 if f.flow_type == "FIRE" else f.value("density", t),
+            f.value("temperature", t), self.fuel_in, self.react_in, self.fuel, self.react,
+            f.value("fuel_amount", t), f.flow_type != "SMOKE", self._fuel_texture(f, n, t),
+            warmup=(f.ignite_warmup, f.ignite_speed, lit_s) if f.ignite_warmup > 0.0 else None)
+
+    def _fuel_texture(self, f: MeshFlow, n: int, t: float):
+        """Backend fuel_texture for flow number n at scene time t (frames), None when off.
+        Noise space is world space / fuel_noise_size, so the pattern stays put when the domain is
+        resized and each flow gets its own pattern (seed n)."""
+        if not (self.fire and f.fuel_noise and f.flow_type != "SMOKE"):
+            return None
+        size = float(f.fuel_noise_size)
+        return dict(octaves=int(f.fuel_noise_detail) + 1, seed=n, scale=self.dx / size,
+                    offset=tuple(float(c) / size for c in self.s.min_corner),
+                    w=t / self.s.fps * f.fuel_noise_speed, low=f.fuel_noise_min, high=f.fuel_noise_max)
 
     def _rasterize_moving_obstacles(self, t: float, dt: float) -> None:
         """Blender `update_obstacles` + the obstacle part of `smoke_step` for
@@ -712,6 +873,14 @@ class SmokeSolver(_FrameStepper):
 
     def _substep(self, dt: float) -> tuple[int, int | None]:
         """-> (CG iterations, PD iterations or None without guiding)."""
+        self._dt_seconds = dt / self.frame_length_unscaled / self.s.fps
+        r = self._substep_grid(dt)
+        if self.ink:  # the particles ride the new velocity; their splat replaces the grid density
+            self.ink.advect(self.vel, dt)
+            self.ink.splat(self.density)
+        return r
+
+    def _substep_grid(self, dt: float) -> tuple[int, int | None]:
         b, s, flags, vel = self.b, self.s, self.flags, self.vel
         scale = dt / self.frame_length_unscaled
 
@@ -726,6 +895,8 @@ class SmokeSolver(_FrameStepper):
         b.set_inflow_flags(flags, self.phi_in)
         if self.phi_obs is not None:
             b.set_obstacle_flags(flags, self.phi_obs)
+        if self.ink:  # new ink where the flows raise the density above the particles' own
+            self.ink.seed(self.density_in, self.density)
         b.apply_emission(flags, self.density, self.density_in, self.emission_in)
         b.apply_emission(flags, self.heat, self.heat_in, self.emission_in)
         if self.diffusion:  # fuel and react are Y_F and Y_P: the source enters as mass, not by emission
@@ -741,7 +912,10 @@ class SmokeSolver(_FrameStepper):
                 b.combust(self.fuel, self.density, self.heat, self.expansion_div, s.burning_rate,
                           s.flame_ignition, s.flame_max_temp, s.heat_release, s.flame_smoke,
                           s.cooling, s.cooling_radiative, s.expansion, dt,
-                          scale / s.fps)
+                          scale / s.fps, s.flame_smoke_density)
+                if self.spread_tmp is not None:
+                    b.flame_spread(self.fuel, self.heat, self.spread_tmp, s.flame_ignition,
+                                   s.flame_max_temp, s.flame_spread / self.dx, scale / s.fps)
             else:
                 b.process_burn(self.fuel, self.density, self.react, self.heat, s.burning_rate,
                                s.flame_smoke, s.flame_ignition, s.flame_max_temp, dt)
@@ -783,11 +957,14 @@ class SmokeSolver(_FrameStepper):
     def _advect_scalars(self, dt: float) -> None:
         b, flags, vel = self.b, self.flags, self.vel
         if self.diffusion:  # species and density conservatively (heat follows Y_P); smoke as usual
-            b.mixfrac_transport(self.mixfrac, flags, vel, self.fuel, self.react, self.heat,
-                                dt / self.frame_length_unscaled / self.s.fps)
+            dt_s = dt / self.frame_length_unscaled / self.s.fps
+            b.mixfrac_transport(self.mixfrac, flags, vel, self.fuel, self.react, self.heat, dt_s)
             b.advect(flags, vel, self.density, dt)
+            b.advect(flags, vel, self.soot, dt)
+            b.mixfrac_soot(self.mixfrac, flags, self.fuel, self.react, self.soot, dt_s)
             return
-        b.advect(flags, vel, self.density, dt)
+        if not self.ink:  # ink: the particles carry the density
+            b.advect(flags, vel, self.density, dt)
         b.advect(flags, vel, self.heat, dt)
         if self.fire:
             b.advect(flags, vel, self.fuel, dt)
@@ -825,6 +1002,10 @@ class SmokeSolver(_FrameStepper):
                                     s.flame_vorticity * scale)
         elif s.vorticity:
             b.vorticity_confinement(flags, vel, s.vorticity * scale)
+        if s.turbulence:
+            b.turbulence(flags, vel, self.density, s.turbulence * self.scale_acc * dt,
+                         s.turbulence_size / self.dx, t / s.fps * s.turbulence_speed,
+                         s.turbulence_octaves, s.turbulence_edge)
         if self.combustion and not self.diffusion:
             b.fire_forces(flags, vel, self.heat, s.disturbance * self.scale_acc * dt,
                           s.disturbance_size / self.dx, t / s.fps * s.disturbance_rate,
@@ -855,6 +1036,8 @@ class SmokeSolver(_FrameStepper):
             # alpha = dt_s / dx^2 = vel_scale dt / dx (dt_s = vel_scale dt dx), dx in metres.
             b.gas_kelvin(self.heat, self.kelvin, s.ambient_kelvin, s.flame_kelvin, s.flame_max_temp)
             b.solve_diffusion(flags, vel, self.vel_scale * self.dt / self.dx, kelvin=self.kelvin)
+        if final and self.ink and s.ink_viscosity > 0.0:  # the liquid's viscosity, alpha = nu dt / dx^2
+            b.solve_diffusion(flags, vel, s.ink_viscosity * self._dt_seconds / self.dx ** 2)
         b.set_wall_bcs(flags, vel, self.obvel)
         if self.dim2:
             b.mirror_slab(vel)  # drops y face velocities the obstacle BCs may set
@@ -892,9 +1075,10 @@ def update_forces(sol, t, density=None, fuel=None) -> bool:
         return False
     if getattr(sol, "forces", None) is None:
         sol.forces = sol.b.vector_grid(sol.shape)
-    cell = tuple(n / m for n, m in zip(s.size, sol.shape))
+    # Liquid with walls_outside: the grid is larger than the box (box_shape cells) and starts at sol.min_corner.
+    cell = tuple(n / m for n, m in zip(s.size, getattr(sol, "box_shape", sol.shape)))
     return sol.b.compute_forces(sol.flags, sol.vel, sol.forces, [f.at(t) for f in s.force_fields],
-                                s.effector_weights, s.min_corner, cell, s.render_fps or round(s.fps), mat3=np.reshape(s.domain_mat3, (3, 3)), density=density, fuel=fuel,
+                                s.effector_weights, getattr(sol, "min_corner", s.min_corner), cell, s.render_fps or round(s.fps), mat3=np.reshape(s.domain_mat3, (3, 3)), density=density, fuel=fuel,
                                 phi_obs=sol.phi_obs)
 
 

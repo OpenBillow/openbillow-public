@@ -60,6 +60,7 @@ class WarpParticles:
     cz: wp.array | None = None
     life: wp.array | None = None  # secondary particles: lifetime (capacity,) float32, or None
     toff: wp.array | None = None  # ST-FLIP: time offset (capacity,) float32 (solver time units), or None
+    col: wp.array | None = None   # CODE-LIQ-030: linear RGB colour (capacity,) vec3, or None
     scratch: dict = field(default_factory=dict, repr=False)  # work arrays, see _slot_scratch
 
     @property
@@ -99,12 +100,25 @@ def _count_kernel(pos: wp.array(dtype=wp.vec3), flag: wp.array(dtype=wp.int32), 
     wp.atomic_add(total, 0, 1)
 
 
+@wp.func
+def _cell_end(start: wp.array3d(dtype=wp.int32), total: wp.array(dtype=wp.int32),
+              nx: int, ny: int, nz: int, i: int, j: int, k: int):
+    # One past the last index slot of a cell: the start of the next cell in key order.
+    if k + 1 < nz:
+        return start[i, j, k + 1]
+    if j + 1 < ny:
+        return start[i, j + 1, 0]
+    if i + 1 < nx:
+        return start[i + 1, 0, 0]
+    return total[0]
+
+
 @wp.kernel
 def _union_kernel(start: wp.array3d(dtype=wp.int32), sorted_idx: wp.array(dtype=wp.int32),
                   total: wp.array(dtype=wp.int32), pos: wp.array(dtype=wp.vec3),
                   scale: float, phi: wp.array3d(dtype=wp.float32), radius: float, r: int):
-    # ComputeUnionLevelsetPindex; the cell range ends at the next cell in
-    # linear order (the last cell ends at the particle total).
+    # ComputeUnionLevelsetPindex. Cells are in linear order with z fastest, so the cells
+    # zlo..zhi of one (x, y) column hold one contiguous particle range (CODE-LIQ-024).
     i, j, k = wp.tid()
     nx = phi.shape[0]
     ny = phi.shape[1]
@@ -114,17 +128,13 @@ def _union_kernel(start: wp.array3d(dtype=wp.int32), sorted_idx: wp.array(dtype=
         return
     g = wp.vec3(float(i) + 0.5, float(j) + 0.5, float(k) + 0.5)
     phiv = radius * 1.0
-    for zj in range(wp.max(0, k - r), wp.min(k + r, nz - 1) + 1):
+    zlo = wp.max(0, k - r)
+    zhi = wp.min(k + r, nz - 1)
+    for xj in range(wp.max(0, i - r), wp.min(i + r, nx - 1) + 1):
         for yj in range(wp.max(0, j - r), wp.min(j + r, ny - 1) + 1):
-            for xj in range(wp.max(0, i - r), wp.min(i + r, nx - 1) + 1):
-                p0 = start[xj, yj, zj]
-                lin = (xj * ny + yj) * nz + zj
-                p1 = total[0]
-                if lin + 1 < nx * ny * nz:
-                    p1 = start[(lin + 1) // (ny * nz), ((lin + 1) // nz) % ny, (lin + 1) % nz]
-                for q in range(p0, p1):
-                    d = g - pos[sorted_idx[q]] * scale
-                    phiv = wp.min(phiv, wp.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) - radius)
+            for q in range(start[xj, yj, zlo], _cell_end(start, total, nx, ny, nz, xj, yj, zhi)):
+                d = g - pos[sorted_idx[q]] * scale
+                phiv = wp.min(phiv, wp.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) - radius)
     phi[i, j, k] = phiv
 
 
@@ -145,20 +155,16 @@ def _averaged_ls_kernel(start: wp.array3d(dtype=wp.int32), sorted_idx: wp.array(
     wacc = float(0.0)
     racc = float(0.0)
     pacc = wp.vec3(0.0)
-    for zj in range(wp.max(0, k - r), wp.min(k + r, nz - 1) + 1):
+    zlo = wp.max(0, k - r)
+    zhi = wp.min(k + r, nz - 1)
+    for xj in range(wp.max(0, i - r), wp.min(i + r, nx - 1) + 1):
         for yj in range(wp.max(0, j - r), wp.min(j + r, ny - 1) + 1):
-            for xj in range(wp.max(0, i - r), wp.min(i + r, nx - 1) + 1):
-                p0 = start[xj, yj, zj]
-                lin = (xj * ny + yj) * nz + zj
-                p1 = total[0]
-                if lin + 1 < nx * ny * nz:
-                    p1 = start[(lin + 1) // (ny * nz), ((lin + 1) // nz) % ny, (lin + 1) % nz]
-                for q in range(p0, p1):
-                    pp = pos[sorted_idx[q]] * scale
-                    w = wp.max(0.0, 1.0 - wp.length_sq(g - pp) * sinv)
-                    wacc += w
-                    racc += radius * w
-                    pacc += pp * w
+            for q in range(start[xj, yj, zlo], _cell_end(start, total, nx, ny, nz, xj, yj, zhi)):
+                pp = pos[sorted_idx[q]] * scale
+                w = wp.max(0.0, 1.0 - wp.length_sq(g - pp) * sinv)
+                wacc += w
+                racc += radius * w
+                pacc += pp * w
     phiv = radius
     if wacc > VECTOR_EPSILON:
         racc = racc / wacc
@@ -437,15 +443,16 @@ def _fixed(v: float) -> wp.int64:
 
 @wp.kernel
 def _ls_volume_kernel(phi: wp.array3d(dtype=wp.float32), flags: wp.array3d(dtype=wp.int32),
-                      out: wp.array(dtype=wp.int64), w: int):
+                      out: wp.array(dtype=wp.int64), w: int, sc: int):
     i, j, k = wp.tid()
     # The border layers hold a Neumann copy of phi, obstacles an extrapolated one: no liquid.
+    # sc > 1: phi is the mesh grid, sc times finer than flags, its values in simulation cells.
     if (i < w or j < w or k < w or i >= phi.shape[0] - w or j >= phi.shape[1] - w
-            or k >= phi.shape[2] - w or (flags[i, j, k] & OBSTACLE) != 0):
+            or k >= phi.shape[2] - w or (flags[i // sc, j // sc, k // sc] & OBSTACLE) != 0):
         return
-    f = wp.clamp(0.5 - phi[i, j, k], 0.0, 1.0)
+    f = wp.clamp(0.5 - phi[i, j, k] * float(sc), 0.0, 1.0)
     if f > 0.0:
-        wp.atomic_add(out, 0, _fixed(f))
+        wp.atomic_add(out, 0, _fixed(f / float(sc * sc * sc)))
 
 
 @wp.func
@@ -497,19 +504,6 @@ def _flags_from_ls_kernel(flags: wp.array3d(dtype=wp.int32), phi: wp.array3d(dty
     flags[i, j, k] = f | wp.where(v <= 0.0, FLUID, EMPTY)
 
 # ---- particle/grid transfer (step 20) -----------------------------------------
-
-@wp.func
-def _cell_end(start: wp.array3d(dtype=wp.int32), total: wp.array(dtype=wp.int32),
-              nx: int, ny: int, nz: int, i: int, j: int, k: int):
-    # One past the last index slot of a cell: the start of the next cell in key order.
-    if k + 1 < nz:
-        return start[i, j, k + 1]
-    if j + 1 < ny:
-        return start[i, j + 1, 0]
-    if i + 1 < nx:
-        return start[i + 1, 0, 0]
-    return total[0]
-
 
 @wp.func
 def _axis_weight(x: float, n: int, a: int):
@@ -946,7 +940,7 @@ def _adjust_kill_kernel(start: wp.array3d(dtype=wp.int32), sorted_idx: wp.array(
                         total: wp.array(dtype=wp.int32), pos: wp.array(dtype=wp.vec3),
                         flag: wp.array(dtype=wp.int32), phi: wp.array3d(dtype=wp.float32),
                         cnt: wp.array3d(dtype=wp.int32), max_parts: int, surface_ls: float,
-                        band: float):
+                        band: float, surface_max: int):
     # adjustNumber, first loop, one cell at a time. The index lists a cell's particles in
     # ascending array order, so this is Mantaflow's serial result on every run.
     i, j, k = wp.tid()
@@ -961,7 +955,8 @@ def _adjust_kill_kernel(start: wp.array3d(dtype=wp.int32), sorted_idx: wp.array(
     for q in range(start[i, j, k], p1):
         t = sorted_idx[q]
         phiv = sample(phi, pos[t])
-        if phiv > 0.0 or (band > 0.0 and phiv < -band) or (num > max_parts and phiv <= surface_ls):
+        full = num > max_parts and (phiv <= surface_ls or (surface_max > 0 and num > surface_max))
+        if phiv > 0.0 or (band > 0.0 and phiv < -band) or full:
             flag[t] = flag[t] | PDELETE
         else:
             num += 1
@@ -1028,6 +1023,193 @@ def _compact_float_kernel(alive: wp.array(dtype=wp.int32), slot: wp.array(dtype=
     t = wp.tid()
     if alive[t] != 0:
         dst[slot[t]] = src[t]
+
+
+# ---- liquid colour (CODE-LIQ-030) ------------------------------------------------
+# Colours are linear RGB per particle. Every new colour is a convex combination of existing
+# ones (a flow's colour, or neighbouring particles'), so with no diffusion a colour never
+# leaves the range of the flow colours.
+
+@wp.kernel
+def _colour_take_const_kernel(phi_f: wp.array3d(dtype=wp.float32), phi_in: wp.array3d(dtype=wp.float32),
+                              col_in: wp.array3d(dtype=wp.vec3), c: wp.vec3):
+    # Before joining a flow's level set into phi_in: the cells it is nearest to take its colour.
+    i, j, k = wp.tid()
+    if phi_f[i, j, k] < phi_in[i, j, k]:
+        col_in[i, j, k] = c
+
+
+@wp.kernel
+def _colour_take_grid_kernel(phi_f: wp.array3d(dtype=wp.float32), phi_in: wp.array3d(dtype=wp.float32),
+                             col_f: wp.array3d(dtype=wp.vec3), col_in: wp.array3d(dtype=wp.vec3)):
+    i, j, k = wp.tid()
+    if phi_f[i, j, k] < phi_in[i, j, k]:
+        col_in[i, j, k] = col_f[i, j, k]
+
+
+@wp.kernel
+def _colour_from_cell_kernel(pos: wp.array(dtype=wp.vec3), col: wp.array(dtype=wp.vec3), base: int,
+                             src: wp.array3d(dtype=wp.vec3)):
+    # New inflow particles: the colour of the cell they were seeded in (nearest, no blending).
+    t = wp.tid()
+    p = pos[base + t]
+    i = wp.clamp(int(wp.floor(p[0])), 0, src.shape[0] - 1)
+    j = wp.clamp(int(wp.floor(p[1])), 0, src.shape[1] - 1)
+    k = wp.clamp(int(wp.floor(p[2])), 0, src.shape[2] - 1)
+    col[base + t] = src[i, j, k]
+
+
+@wp.kernel
+def _colour_splat_kernel(pos: wp.array(dtype=wp.vec3), flag: wp.array(dtype=wp.int32),
+                         col: wp.array(dtype=wp.vec3), acc: wp.array4d(dtype=wp.int64),
+                         total: wp.array(dtype=wp.int64)):
+    # Trilinear splat to the cell centres, (r, g, b, weight) in fixed point so the sums do not
+    # depend on the order of the atomics (a resumed bake matches an unbroken one); total =
+    # (sum of colours, count) for the fallback.
+    t = wp.tid()
+    if (flag[t] & PDELETE) != 0:
+        return
+    p = pos[t] - wp.vec3(0.5, 0.5, 0.5)
+    c = col[t]
+    for q in range(3):
+        wp.atomic_add(total, q, _fixed(c[q]))
+    wp.atomic_add(total, 3, wp.int64(1))
+    i0 = int(wp.floor(p[0]))
+    j0 = int(wp.floor(p[1]))
+    k0 = int(wp.floor(p[2]))
+    fx = p[0] - float(i0)
+    fy = p[1] - float(j0)
+    fz = p[2] - float(k0)
+    for a in range(2):
+        i = wp.clamp(i0 + a, 0, acc.shape[0] - 1)
+        wx = wp.where(a == 0, 1.0 - fx, fx)
+        for b in range(2):
+            j = wp.clamp(j0 + b, 0, acc.shape[1] - 1)
+            wy = wp.where(b == 0, 1.0 - fy, fy)
+            for e in range(2):
+                k = wp.clamp(k0 + e, 0, acc.shape[2] - 1)
+                ww = wx * wy * wp.where(e == 0, 1.0 - fz, fz)
+                if ww > 0.0:
+                    for q in range(3):
+                        wp.atomic_add(acc, i, j, k, q, _fixed(c[q] * ww))
+                    wp.atomic_add(acc, i, j, k, 3, _fixed(ww))
+
+
+@wp.kernel
+def _colour_norm_kernel(acc: wp.array4d(dtype=wp.int64), col: wp.array3d(dtype=wp.vec3),
+                        w: wp.array3d(dtype=wp.float32)):
+    # col -> mean colour where known, 0 elsewhere; w -> 1 known, 0 unknown.
+    i, j, k = wp.tid()
+    s = wp.float64(acc[i, j, k, 3])
+    if s > wp.float64(16.0):  # weight > ~1e-6
+        col[i, j, k] = wp.vec3(float(wp.float64(acc[i, j, k, 0]) / s), float(wp.float64(acc[i, j, k, 1]) / s),
+                               float(wp.float64(acc[i, j, k, 2]) / s))
+        w[i, j, k] = 1.0
+    else:
+        col[i, j, k] = wp.vec3()
+        w[i, j, k] = 0.0
+
+
+@wp.kernel
+def _colour_dilate_kernel(src: wp.array3d(dtype=wp.vec3), sm: wp.array3d(dtype=wp.float32),
+                          dst: wp.array3d(dtype=wp.vec3), dm: wp.array3d(dtype=wp.float32)):
+    # One layer outwards: an unknown cell takes the mean of its known face neighbours.
+    i, j, k = wp.tid()
+    if sm[i, j, k] > 0.0:
+        dst[i, j, k] = src[i, j, k]
+        dm[i, j, k] = 1.0
+        return
+    c = wp.vec3()
+    n = float(0.0)
+    for q in range(6):
+        o = nb6(q)
+        a = i + o[0]
+        b = j + o[1]
+        e = k + o[2]
+        if a >= 0 and b >= 0 and e >= 0 and a < src.shape[0] and b < src.shape[1] and e < src.shape[2]:
+            if sm[a, b, e] > 0.0:
+                c = c + src[a, b, e]
+                n = n + 1.0
+    if n > 0.0:
+        dst[i, j, k] = c / n
+        dm[i, j, k] = 1.0
+    else:
+        dst[i, j, k] = wp.vec3()
+        dm[i, j, k] = 0.0
+
+
+@wp.kernel
+def _colour_combine_kernel(col: wp.array3d(dtype=wp.vec3), mask: wp.array3d(dtype=wp.float32),
+                           base: wp.array3d(dtype=wp.vec3), base_w: wp.array3d(dtype=wp.float32),
+                           phi: wp.array3d(dtype=wp.float32)):
+    # Liquid cells without particles (below the narrow band) keep the advected grid colour,
+    # stored premultiplied by its advected known-weight (unknown cells weigh 0, never black).
+    i, j, k = wp.tid()
+    w = base_w[i, j, k]
+    if mask[i, j, k] == 0.0 and phi[i, j, k] < 0.0 and w > 1.0e-4:
+        col[i, j, k] = base[i, j, k] / w
+        mask[i, j, k] = 1.0
+
+
+@wp.kernel
+def _colour_blur_kernel(src: wp.array3d(dtype=wp.vec3), mask: wp.array3d(dtype=wp.float32),
+                        dst: wp.array3d(dtype=wp.vec3), amount: float):
+    # Diffusion on the grid: each known cell moves `amount` of the way to the mean of itself and
+    # its known face neighbours.
+    i, j, k = wp.tid()
+    c = src[i, j, k]
+    if mask[i, j, k] == 0.0:
+        dst[i, j, k] = c
+        return
+    m = c
+    n = float(1.0)
+    for q in range(6):
+        o = nb6(q)
+        a = i + o[0]
+        b = j + o[1]
+        e = k + o[2]
+        if a >= 0 and b >= 0 and e >= 0 and a < src.shape[0] and b < src.shape[1] and e < src.shape[2]:
+            if mask[a, b, e] > 0.0:
+                m = m + src[a, b, e]
+                n = n + 1.0
+    dst[i, j, k] = c + amount * (m / n - c)
+
+
+@wp.func
+def _colour_at(grid: wp.array3d(dtype=wp.vec3), mask: wp.array3d(dtype=wp.float32), p: wp.vec3,
+               fallback: wp.vec3):
+    # Interpolated over the known corners only (renormalised), so the result stays a convex
+    # combination of particle colours; `fallback` where none is known.
+    m = sample(mask, p)
+    if m > 1.0e-6:
+        return sample_vec(grid, p) / m
+    return fallback
+
+
+@wp.kernel
+def _colour_from_grid_kernel(pos: wp.array(dtype=wp.vec3), col: wp.array(dtype=wp.vec3), base: int,
+                             grid: wp.array3d(dtype=wp.vec3), mask: wp.array3d(dtype=wp.float32),
+                             total: wp.array(dtype=wp.int64)):
+    # Reseeded particles: their neighbours' colour; the mean of all particles if none is near.
+    t = wp.tid()
+    fb = wp.vec3(1.0, 1.0, 1.0)
+    if total[3] > wp.int64(0):
+        d = wp.float64(total[3]) * wp.float64(FIXED_ONE)
+        fb = wp.vec3(float(wp.float64(total[0]) / d), float(wp.float64(total[1]) / d),
+                     float(wp.float64(total[2]) / d))
+    col[base + t] = _colour_at(grid, mask, pos[base + t], fb)
+
+
+@wp.kernel
+def _colour_relax_kernel(pos: wp.array(dtype=wp.vec3), flag: wp.array(dtype=wp.int32),
+                         col: wp.array(dtype=wp.vec3), grid: wp.array3d(dtype=wp.vec3),
+                         mask: wp.array3d(dtype=wp.float32), amount: float):
+    # Diffusion: move each colour `amount` of the way to the local mean.
+    t = wp.tid()
+    if (flag[t] & PDELETE) != 0:
+        return
+    c = col[t]
+    col[t] = c + amount * (_colour_at(grid, mask, pos[t], c) - c)
 
 
 @wp.kernel
@@ -1192,6 +1374,79 @@ def _unjitter_kernel(pos: wp.array(dtype=wp.vec3), flag: wp.array(dtype=wp.int32
         for a in range(3):
             p[a] = wp.clamp(p[a], 0.0, float(flags.shape[a] - 1))
     out[t] = p
+
+
+@wp.kernel
+def _relax_kernel(start: wp.array3d(dtype=wp.int32), sorted_idx: wp.array(dtype=wp.int32),
+                  total: wp.array(dtype=wp.int32), pos: wp.array(dtype=wp.vec3),
+                  flag: wp.array(dtype=wp.int32), n: int, flags: wp.array3d(dtype=wp.int32),
+                  phi: wp.array3d(dtype=wp.float32), radius: float, strength: float,
+                  max_step: float, surface: float, out: wp.array(dtype=wp.vec3)):
+    # CODE-LIQ-025: particle position correction. Each particle is pushed away from the
+    # neighbours closer than `radius` (cells), weight (1 - d/r)^2, so clusters and lines
+    # spread back towards uniform spacing. Jacobi: reads pos, writes out. Within `surface`
+    # cells of the free surface (phi > -surface) the outward normal part is dropped, so the
+    # surface does not swell; a move into an obstacle cell is dropped per axis.
+    t = wp.tid()
+    if t >= n:
+        return
+    p = pos[t]
+    out[t] = p
+    if (flag[t] & PDELETE) != 0:
+        return
+    nx = flags.shape[0]
+    ny = flags.shape[1]
+    nz = flags.shape[2]
+    sh = wp.vec3i(nx, ny, nz)
+    c = cell_of(p, sh)
+    if c[0] < 0:
+        return
+    acc = wp.vec3(0.0, 0.0, 0.0)
+    zlo = wp.max(0, c[2] - 1)
+    zhi = wp.min(c[2] + 1, nz - 1)
+    for xj in range(wp.max(0, c[0] - 1), wp.min(c[0] + 1, nx - 1) + 1):
+        for yj in range(wp.max(0, c[1] - 1), wp.min(c[1] + 1, ny - 1) + 1):
+            for q in range(start[xj, yj, zlo], _cell_end(start, total, nx, ny, nz, xj, yj, zhi)):
+                o = sorted_idx[q]
+                if o != t:
+                    d = p - pos[o]
+                    dist = wp.length(d)
+                    if dist < radius:
+                        w = 1.0 - dist / radius
+                        if dist > 1.0e-6:
+                            acc += d * (w * w / dist)
+                        else:  # coincident: split them along a fixed direction by index
+                            sgn = 1.0
+                            if o > t:
+                                sgn = -1.0
+                            acc += wp.vec3(0.577, 0.577, 0.577) * sgn
+    dp = acc * (strength * radius)
+    ln = wp.length(dp)
+    if ln > max_step:
+        dp = dp * (max_step / ln)
+    v = sample(phi, p)
+    if v > -surface:
+        i = wp.clamp(c[0], 1, nx - 2)
+        j = wp.clamp(c[1], 1, ny - 2)
+        k = wp.clamp(c[2], 1, nz - 2)
+        g = wp.vec3(phi[i + 1, j, k] - phi[i - 1, j, k], phi[i, j + 1, k] - phi[i, j - 1, k],
+                    phi[i, j, k + 1] - phi[i, j, k - 1])
+        gl = wp.length(g)
+        if gl > VECTOR_EPSILON:
+            g = g / gl
+            dn = wp.dot(dp, g)
+            if dn > 0.0:
+                dp = dp - g * dn
+    for a in range(3):
+        if dp[a] != 0.0:
+            e = wp.vec3i(c[0], c[1], c[2])
+            if dp[a] > 0.0:
+                e[a] = int(wp.floor(p[a] + dp[a] + 0.5))
+            else:
+                e[a] = int(wp.floor(p[a] + dp[a] - 0.5))
+            if e[a] < 0 or e[a] >= sh[a] or (flags[e[0], e[1], e[2]] & OBSTACLE) != 0:
+                dp[a] = 0.0
+    out[t] = p + dp
 
 
 @wp.kernel
@@ -1625,7 +1880,7 @@ class LiquidMixin:
     def particle_capacity(self, parts):
         return parts.capacity
 
-    def particles(self, capacity, apic=False, life=False, toff=False):
+    def particles(self, capacity, apic=False, life=False, toff=False, col=False):
         d = self.device
         cap = max(int(capacity), 1)
         parts = WarpParticles(wp.zeros(cap, dtype=wp.vec3, device=d),
@@ -1637,15 +1892,17 @@ class LiquidMixin:
             parts.life = wp.zeros(cap, dtype=wp.float32, device=d)
         if toff:
             parts.toff = wp.zeros(cap, dtype=wp.float32, device=d)
+        if col:
+            parts.col = wp.zeros(cap, dtype=wp.vec3, device=d)
         self._allocated += cap * self._bytes_per_particle(parts)
         return parts
 
     @staticmethod
     def _bytes_per_particle(parts):
         return (28 + (36 if parts.cx is not None else 0) + (4 if parts.life is not None else 0)
-                + (4 if parts.toff is not None else 0))
+                + (4 if parts.toff is not None else 0) + (12 if parts.col is not None else 0))
 
-    def set_particles(self, parts, pos, vel=None, flag=None, affine=None, life=None, toff=None):
+    def set_particles(self, parts, pos, vel=None, flag=None, affine=None, life=None, toff=None, col=None):
         pos = np.asarray(pos, np.float32).reshape(-1, 3)
         n = pos.shape[0]
         if n > parts.capacity:
@@ -1668,6 +1925,9 @@ class LiquidMixin:
             parts.toff.zero_()
             if n and toff is not None:
                 parts.toff[:n].assign(np.asarray(toff, np.float32).reshape(n))
+        if parts.col is not None and n:
+            parts.col[:n].assign(np.ones((n, 3), np.float32) if col is None
+                                 else np.asarray(col, np.float32).reshape(n, 3))
         parts.n = n
 
     @staticmethod
@@ -1696,6 +1956,63 @@ class LiquidMixin:
 
     def get_particle_toff(self, parts):
         return None if parts.toff is None else self._download(parts.toff, parts.n)
+
+    def get_particle_colour(self, parts):
+        return None if parts.col is None else self._download(parts.col, parts.n)
+
+    # ---- liquid colour (CODE-LIQ-030) ----
+
+    def take_flow_colour(self, phi_flow, phi_in, col_in, colour):
+        """Before `join(phi_in, phi_flow)`: cells where phi_flow is below phi_in take `colour`
+        (an (r, g, b) tuple, or a vec3 grid of per-cell colours) in col_in."""
+        if isinstance(colour, wp.array):
+            wp.launch(_colour_take_grid_kernel, dim=phi_in.shape, inputs=[phi_flow, phi_in, colour, col_in],
+                      device=self.device)
+        else:
+            wp.launch(_colour_take_const_kernel, dim=phi_in.shape,
+                      inputs=[phi_flow, phi_in, col_in, wp.vec3(*(float(c) for c in colour))],
+                      device=self.device)
+
+    def particle_colour_grid(self, parts, shape, dilate=1, base=None, phi=None):
+        """Mean particle colour per cell (trilinear splat); with `base` = (premultiplied vec3
+        grid, weight grid) and `phi`, liquid cells (phi < 0) without particles take base's colour
+        (the narrow band's interior); then grown `dilate` layers outwards.
+        -> (colour vec3 grid, known mask float grid (1/0), total int64[4] (fixed-point sum of colours, count)).
+        Scratch arrays: valid until the next call."""
+        dev = self.device
+        key = (tuple(shape), "colour_fixed")
+        if key not in self._tmp:
+            self._tmp[key] = self._new(tuple(shape) + (4,), wp.int64)
+        fixed = self._tmp[key]
+        fixed.zero_()
+        total = self._result(wp.int64, 4)
+        if parts.n:
+            wp.launch(_colour_splat_kernel, dim=parts.n,
+                      inputs=[parts.pos, parts.flag, parts.col, fixed, total], device=dev)
+        acc, w = self._scratch_vec(shape, "colour_a"), self._scratch_float(shape, "colour_wa")
+        wp.launch(_colour_norm_kernel, dim=shape, inputs=[fixed, acc, w], device=dev)
+        if base is not None:
+            wp.launch(_colour_combine_kernel, dim=shape, inputs=[acc, w, base[0], base[1], phi], device=dev)
+        if dilate > 0:
+            b, wb = self._scratch_vec(shape, "colour_b"), self._scratch_float(shape, "colour_wb")
+            for _ in range(int(dilate)):
+                wp.launch(_colour_dilate_kernel, dim=shape, inputs=[acc, w, b, wb], device=dev)
+                acc, w, b, wb = b, wb, acc, w
+        return acc, w, total
+
+    def blur_colour_grid(self, grid, out, amount):
+        """out = grid colour (from particle_colour_grid) moved `amount` of the way to the local
+        mean over known cells."""
+        wp.launch(_colour_blur_kernel, dim=out.shape, inputs=[grid[0], grid[1], out, float(amount)],
+                  device=self.device)
+
+    def diffuse_particle_colour(self, parts, grid, amount):
+        """Move each particle's colour `amount` (0..1) of the way to the local mean
+        (`grid` from particle_colour_grid)."""
+        if parts.n and amount > 0.0:
+            wp.launch(_colour_relax_kernel, dim=parts.n,
+                      inputs=[parts.pos, parts.flag, parts.col, grid[0], grid[1], float(amount)],
+                      device=self.device)
 
     def grid_particle_index(self, parts, shape, scale=1.0, transient=False, clamp=False):
         # clamp: file a particle outside the grid under the nearest cell instead of leaving it out.
@@ -1864,9 +2181,9 @@ class LiquidMixin:
     def update_flags_from_levelset(self, flags, phi):
         wp.launch(_flags_from_ls_kernel, dim=flags.shape, inputs=[flags, phi], device=self.device)
 
-    def levelset_volume(self, phi, flags, border=1):
+    def levelset_volume(self, phi, flags, border=1, scale=1):
         out = self._result(wp.int64)
-        wp.launch(_ls_volume_kernel, dim=phi.shape, inputs=[phi, flags, out, int(border)],
+        wp.launch(_ls_volume_kernel, dim=phi.shape, inputs=[phi, flags, out, int(border) * int(scale), int(scale)],
                   device=self.device)
         return float(out.numpy()[0]) / FIXED_ONE
 
@@ -1959,12 +2276,14 @@ class LiquidMixin:
                   device=self.device)
 
     def adjust_number(self, parts, vel, flags, min_particles, max_particles, phi,
-                      radius_factor=1.0, narrow_band=-1.0, exclude=None):
+                      radius_factor=1.0, narrow_band=-1.0, exclude=None, surface_max=0, colour_grid=None):
         dev = self.device
         shape = tuple(phi.shape)
         surface_ls = float(np.float32(-math.sqrt(3.0) * (radius_factor + 0.01)))
         band = float(np.float32(narrow_band))
         n = parts.n
+        if parts.col is not None and colour_grid is None:  # before any particle moves or dies
+            colour_grid = self.particle_colour_grid(parts, shape)
         cnt = self._scratch_int(shape)
         if n:
             # Its own index: the one built for the level set is stale once outflow compacts.
@@ -1973,7 +2292,7 @@ class LiquidMixin:
                       device=dev)
             wp.launch(_adjust_kill_kernel, dim=shape,
                       inputs=[index.start, index.sorted, index.total, parts.pos, parts.flag, phi, cnt,
-                              int(max_particles), surface_ls, band], device=dev)
+                              int(max_particles), surface_ls, band, int(surface_max)], device=dev)
         else:
             cnt.zero_()
         # Role names (int_b, int_c) share buffers with the other methods: each consumes its grids before returning.
@@ -1989,6 +2308,9 @@ class LiquidMixin:
             wp.launch(_seed_kernel, dim=shape, inputs=[need, start, self._random_stream(3 * total), n_alive,
                                                        f4(vel), parts.pos, parts.vel, parts.flag,
                                                        *self._affine_args(parts)], device=dev)
+            if parts.col is not None:
+                wp.launch(_colour_from_grid_kernel, dim=total,
+                          inputs=[parts.pos, parts.col, n_alive, *colour_grid], device=dev)
         parts.n = n_alive + total
 
     def _compact(self, parts, extra=0):
@@ -2027,6 +2349,7 @@ class LiquidMixin:
         naff = [wp.empty(cap, dtype=wp.vec3, device=dev) for _ in range(3)] if apic else []
         nlife = wp.empty(cap, dtype=wp.float32, device=dev) if parts.life is not None else None
         ntoff = wp.zeros(cap, dtype=wp.float32, device=dev) if parts.toff is not None else None
+        ncol = wp.zeros(cap, dtype=wp.vec3, device=dev) if parts.col is not None else None
         if n:
             wp.launch(_compact_kernel, dim=n, inputs=[alive, slot, parts.pos, parts.vel, parts.flag,
                                                       npos, nvel, nflag], device=dev)
@@ -2038,7 +2361,10 @@ class LiquidMixin:
             if ntoff is not None:
                 wp.launch(_compact_float_kernel, dim=n, inputs=[alive, slot, parts.toff, ntoff],
                           device=dev)
+            if ncol is not None:
+                wp.launch(_compact_vec_kernel, dim=n, inputs=[alive, slot, parts.col, ncol], device=dev)
         parts.pos, parts.vel, parts.flag, parts.life, parts.toff = npos, nvel, nflag, nlife, ntoff
+        parts.col = ncol
         if apic:
             parts.cx, parts.cy, parts.cz = naff
         self._allocated += (cap - old_cap) * self._bytes_per_particle(parts)
@@ -2086,7 +2412,8 @@ class LiquidMixin:
         n = parts.n
         names = (("pos", "vel", "flag") + (("cx", "cy", "cz") if parts.cx is not None else ())
                  + (("life",) if parts.life is not None else ())
-                 + (("toff",) if parts.toff is not None else ()))
+                 + (("toff",) if parts.toff is not None else ())
+                 + (("col",) if parts.col is not None else ()))
         for name in names:
             old = getattr(parts, name)
             new = wp.zeros(cap, dtype=old.dtype, device=self.device)
@@ -2096,7 +2423,7 @@ class LiquidMixin:
         self._allocated += (cap - old_cap) * self._bytes_per_particle(parts)
 
     def sample_levelset_with_particles(self, phi, flags, parts, discretization, randomness,
-                                       vel_source=None):
+                                       vel_source=None, colour_source=None):
         dev = self.device
         vsrc = vel_source if vel_source is not None else self._dummy_vec
         shape = tuple(phi.shape)
@@ -2134,6 +2461,12 @@ class LiquidMixin:
             return
         self._grow(parts, parts.n + total)
         run(2, rnd, parts.n)
+        if parts.col is not None:  # new particles: their cell's flow colour, else white
+            if colour_source is not None:
+                wp.launch(_colour_from_cell_kernel, dim=total,
+                          inputs=[parts.pos, parts.col, parts.n, colour_source], device=dev)
+            else:
+                parts.col[parts.n:parts.n + total].fill_(wp.vec3(1.0, 1.0, 1.0))
         parts.n += total
 
     def advect_particles(self, parts, flags, vel, dt, delete_in_obstacle=False, skip_new=True):
@@ -2162,6 +2495,17 @@ class LiquidMixin:
                       inputs=[parts.pos, parts.flag, parts.toff, flags, f4(vel), float(cfl_local),
                               int(max_sub), out.pos], device=self.device)
         return out
+
+    def relax_particles(self, parts, index, flags, phi, radius=0.5, strength=0.5,
+                        max_step=0.2, surface=1.0):
+        if not parts.n:
+            return
+        out = self._slot_scratch(parts, "relax_pos", parts.n, wp.vec3)
+        wp.launch(_relax_kernel, dim=parts.n,
+                  inputs=[index.start, index.sorted, index.total, parts.pos, parts.flag, parts.n,
+                          flags, phi, float(radius), float(strength), float(max_step),
+                          float(surface), out], device=self.device)
+        wp.copy(parts.pos, out, count=parts.n)
 
     def push_out_of_obstacles(self, parts, phi_obs, shift=0.0, thresh=0.0):
         if parts.n:

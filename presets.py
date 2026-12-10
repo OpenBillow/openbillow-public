@@ -11,6 +11,7 @@ format 3 when it uses FLAME_FRONT, format 4 when it uses DIFFUSION):
     {"format": 1, "name": "Campfire", "description": "...",
      "domain": {<OpenBillowDomain property>: value, "effector_weights": {...}},
      "flow": {<OpenBillowFlow property>: value},   # applied to every Flow object in the scene
+                                                   # (ignite_core resets to 0 when not listed)
      "material": "OB Campfire",                     # optional, appended from materials.blend
      "recommended_resolution": 320}                 # optional: Resolution Divisions the look was tuned at
 Unknown keys are ignored, so older add-ons can read newer presets."""
@@ -23,11 +24,11 @@ from bpy.types import Operator
 
 from . import ops
 
-FORMAT = 4  # 2: COMBUSTION fire model; 3: FLAME_FRONT; 4: DIFFUSION (older add-ons refuse a newer format)
+FORMAT = 6  # 2: COMBUSTION fire model; 3: FLAME_FRONT; 4: DIFFUSION; 5: flame lit by the `soot` grid, Spread, Burnt Smoke, Ink; 6: Ink with an open side (older add-ons refuse a newer format)
 MATERIALS = "materials.blend"
 INDEX = "index.json"
 SKIP = {"cache_dir", "refresh_vdb", "use_scene_range", "frame_start", "frame_end", "guide_parent", "material",
-        "domain_type_borders"}
+        "domain_type_borders", "preview_resolution"}
 ROOT_OVERRIDE = None  # tests
 _items = {"key": None, "items": []}  # enum items must stay referenced from Python
 
@@ -177,11 +178,32 @@ def _capture(group):
     return out
 
 
+def _needs_format_6(d):
+    """Ink particles leave through open sides only from the version after 0.7.0 (CODE-GAS-057); before, rising
+    smoke on particles piles up under the open top."""
+    return d.use_ink and not all(getattr(d, "use_collision_border_" + s)
+                                 for s in ("front", "back", "left", "right", "top", "bottom"))
+
+
+def _needs_format_5(d):
+    """The look needs what add-ons before 0.7.0 do not have: the bake's `soot` grid (no flame would show), or
+    Spread / Burnt Smoke (a core-lit fireball would not burn), or Ink."""
+    if d.use_ink:
+        return True
+    if d.fire_model == "COMBUSTION":
+        return d.flame_spread > 0 or d.flame_smoke_density > 0
+    if d.fire_model != "DIFFUSION":
+        return False
+    nodes = d.material.node_tree.nodes if d.material and d.material.node_tree else ()
+    return (d.diffusion_look == "CANDLE" and d.material is None) or any(
+        n.type == "ATTRIBUTE" and n.attribute_name == "soot" for n in nodes)
+
+
 def capture(context, name, description=""):
     """Preset dict from the active domain and the first Flow object (for authoring the pack)."""
     ob = ops.domain_of(context)
     d = ob.openbillow.domain
-    fmt = 4 if d.fire_model == "DIFFUSION" else 3 if d.fire_model == "FLAME_FRONT" else 2 if d.fire_model == "COMBUSTION" else 1
+    fmt = 6 if _needs_format_6(d) else 5 if _needs_format_5(d) else 4 if d.fire_model == "DIFFUSION" else 3 if d.fire_model == "FLAME_FRONT" else 2 if d.fire_model == "COMBUSTION" else 1
     preset = {"format": fmt, "name": name, "description": description,
               "domain": _capture(d)}
     flows = ops.scene_objects(context.scene, "FLOW")
@@ -220,8 +242,10 @@ def apply(context, preset):
     skipped = _assign(ob.openbillow.domain, listed)
     n = 1
     if "flow" in preset:
+        flow = dict(preset["flow"])
+        flow.setdefault("ignite_core", 0.0)  # CODE-ADD-043: a core-lit preset must not stick to the next one
         for fo in ops.scene_objects(context.scene, "FLOW"):
-            skipped += _assign(fo.openbillow.flow, preset["flow"])
+            skipped += _assign(fo.openbillow.flow, flow)
             n += 1
     msg = f"Applied '{preset.get('name', '?')}' to {n} object{'s' * (n > 1)}"
     if preset.get("material"):

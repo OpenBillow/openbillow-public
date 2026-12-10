@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Command line: `openbillow_bake.py bake <folder> [--resume] [--frame-end N]
 [--device auto|managed|cpu|cuda:0] [--checkpoint-every 10] [--keep-checkpoints 1] [--break-lock]`;
-other sub-commands: `estimate`, `devices`, `diagnostics`.
+other sub-commands: `estimate`, `devices`, `diagnostics`, `preview`.
 
 Bake folder layout: bake.json + objects.npz in,
 vdb/openbillow_####.vdb, state/state_####.npz, status.json, bake.log (and guide/####.npy
@@ -42,6 +42,17 @@ class BakeError(Exception):
 
 
 # ---- small file helpers ----------------------------------------------------
+
+
+def _extra_grids(sol, settings):
+    """Further float grids for a gas VDB: `fuel` and `soot` (DIFFUSION), `reaction` (fire with reaction_shell > 0)."""
+    extra = {}
+    if sol.diffusion:
+        extra["fuel"] = lambda: sol.output(sol.fuel)
+        extra["soot"] = lambda: sol.output(sol.soot)
+    if sol.fire and getattr(settings, "reaction_shell", 0) > 0:
+        extra["reaction"] = sol.output_reaction
+    return extra or None
 
 def _replace(src, dst, tries=40):
     """os.replace that waits out Windows sharing violations: Blender holds the loaded VDB and
@@ -253,7 +264,8 @@ class Bake:
             f1 = args.frame_end
         if f1 < f0:
             raise BakeError(f"frame_end {f1} < frame_start {f0}", EXIT_SETTINGS)
-        if settings.use_guide and settings.guide_source == "DOMAIN":
+        film = is_film(settings)
+        if not film and settings.use_guide and settings.guide_source == "DOMAIN":
             if not settings.guide_parent:
                 raise BakeError("guide source DOMAIN needs a guide parent", EXIT_SETTINGS)
             parent = os.path.normpath(os.path.join(self.folder, settings.guide_parent))
@@ -264,7 +276,7 @@ class Bake:
             settings = dataclasses.replace(settings, guide_parent=parent)
         os.makedirs(self.vdb_dir, exist_ok=True)  # up front: NFS mkdir races
         os.makedirs(self.state_dir, exist_ok=True)
-        if settings.write_guide:
+        if not film and settings.write_guide:
             os.makedirs(self.guide_dir, exist_ok=True)
         for sub in ("vdb", "state", "guide"):  # leftovers of an interrupted write
             d = glob.escape(os.path.join(self.folder, sub))
@@ -279,6 +291,8 @@ class Bake:
             self.set_status(state="cancelled", eta_s=None, message="cancelled before the first frame")
             log("cancelled before the first frame")
             return EXIT_CANCELLED
+        if film:
+            return self.run_film(settings, f0, f1, hasher, log)
 
         start = self.find_checkpoint(hasher, _legacy_hash(self.folder), f0, log) if args.resume else None
         from . import estimate
@@ -371,24 +385,31 @@ class Bake:
                         stage["surface"] = time.perf_counter() - t
                         return out
                     write_liquid_vdb(tmp, lambda: b.to_numpy(sol.phi), lambda: b.to_numpy(sol.vel),
-                                     settings.min_corner, sol.dx, band=sol.NARROW_BAND,
+                                     sol.min_corner, sol.dx, band=sol.NARROW_BAND,
                                      surface=surface, mesh_scale=sol.mesh_scale,
-                                     wall_layers=sol.mesh_wall_layers, vel_scale=sol.vel_scale)
+                                     wall_layers=sol.mesh_wall_layers, vel_scale=sol.vel_scale,
+                                     colour=sol.colour_grid if settings.use_colour else None)
                     stage["vdb"] = time.perf_counter() - t_out - stage.get("surface", 0.0)
                     if settings.output_particles:
                         t = time.perf_counter()
                         ply = os.path.join(self.vdb_dir, f"particles_{st.frame:04d}.ply")
-                        _replace_write(ply, lambda fh: write_ply(fh, *sol.particles_world()))
+                        _replace_write(ply, lambda fh: write_ply(fh, *sol.particles_world(),
+                                                                 sol.particle_colours()))
                         stage["ply"] = time.perf_counter() - t
                 else:
                     write_vdb(tmp, lambda: sol.output(sol.density), sol.output_temperature,
                               lambda: sol.output(sol.vel), sol.output_min_corner, sol.dx,
                               flame=(lambda: sol.output(sol.flame)) if sol.fire else None,
                               vel_scale=sol.vel_scale,
-                              extra={"fuel": lambda: sol.output(sol.fuel)} if sol.diffusion else None,
+                              extra=_extra_grids(sol, settings),
                               noise=(lambda: b.to_numpy(sol.noise.density),
                                      (lambda: b.to_numpy(sol.noise.flame)) if sol.fire else None,
-                                     sol.noise.upres) if sol.noise else None)
+                                     sol.noise.upres) if sol.noise
+                              else (sol.ink.fine_density, None, sol.ink.upres)
+                              if getattr(sol, "ink", None) else None,
+                              fine_extra={f"ink_{c}": (lambda c=c: sol.ink.fine_density(c))
+                                          for c in range(1, sol.ink.colours)}
+                              if getattr(sol, "ink", None) and sol.ink.colours > 1 else None)
                 if snd:
                     usd = os.path.join(self.vdb_dir, f"particles_snd_{st.frame:04d}.usdc")
                     usd_io.write_frame(tmp_usd, st.frame, sol.secondary_world(),
@@ -451,6 +472,14 @@ class Bake:
                     + "shown once per bake.")
         self.checkpoint(sol, hasher)
         message = ""
+        silent = [n for n, hit in sorted(getattr(sol, "flow_emitted", {}).items()) if not hit]
+        if silent:  # CODE-GAS-058: a source that never reached a cell must not pass as a good bake
+            with open(os.path.join(self.folder, "bake.json"), encoding="utf-8") as fh:
+                rows = json.load(fh).get("flows", [])
+            names = [(rows[n].get("name") if n < len(rows) else "") or f"flow {n + 1}" for n in silent]
+            message = (f"Nothing came from {', '.join(names)}: outside the domain, too thin for the grid, "
+                       "or Surface and Volume Emission are both 0.")
+            log(f"warning: {message}")
         if snd:  # every frame is on disk by now: a failure here must not fail the bake
             try:
                 message = self.merge_secondary(settings, f0, f1, sol.frame > first_frame, log)
@@ -460,6 +489,98 @@ class Bake:
                 log(f"warning: {message}")
             _remove(os.path.join(self.vdb_dir, ".particles_snd.usdc"))  # after the except: Windows locks open files
         self.set_status(state="done", eta_s=0, message=message)
+        log("done")
+        return EXIT_DONE
+
+    def run_film(self, s, f0, f1, hasher, log):
+        """Thin-film puddle bake (CODE-LIQ-032): frame f0 is the initial film, every later frame
+        the state at its end; the same folder layout, status, checkpoints and cancel as the 3D
+        solvers."""
+        from . import estimate
+        from .bakefile import _legacy_hash
+        from .thin_film import ThinFilm, cell_size_check, out_layers, write_frame
+        args = self.args
+        start = self.find_checkpoint(hasher, _legacy_hash(self.folder), f0, log) if args.resume else None
+        level, msg = cell_size_check(s)  # "error" was refused by read_bake
+        nz = out_layers(s)
+        need = estimate.film_bytes(s.shape)
+        b = _pick_backend(args.device, need, log, managed=getattr(args, "managed", False),
+                          host=estimate.film_host_bytes(s.shape, nz))
+        m0 = b.memory()
+        base_used = m0.total - m0.free
+        mode = b.memory_mode
+        self.set_status(device=b.device_name, device_mode=mode)
+        log(f"OpenBillow {__version__}, device {b.device_name} ({mode}), frames {f0}-{f1}, "
+            f"thin film {s.shape[0]}x{s.shape[1]}, dx {s.dx * 1e3:.3g} mm, {nz} output layers")
+        if level == "warn":
+            log(f"warning: {msg}")
+        if m0.total and need > m0.free:
+            what = {"cpu": "RAM", "managed": "VRAM + RAM"}.get(mode, "VRAM")
+            raise BakeError(f"needs about {need / 2**20:.0f} MB of {what} but only "
+                            f"{m0.free / 2**20:.0f} MB are free on {b.device_name}; "
+                            "use larger floor cells or a smaller domain", EXIT_VRAM)
+        tf = ThinFilm(b, s)
+        if tf.mass0 is None:
+            tf.set_height(np.zeros(s.shape))
+        if not args.resume:
+            for sub, pattern in FRAME_FILES:
+                for p in _frames_in(os.path.join(self.folder, sub), pattern).values():
+                    _remove_retry(p)
+        if start is not None:
+            frame, path = start
+            with np.load(path) as z:
+                tf.load_state(z)
+            log(f"resumed from checkpoint frame {frame}")
+        elif args.resume:
+            log("no checkpoint, starting from frame_start")
+        for f, p in _frames_in(self.vdb_dir, "openbillow_*.vdb").items():
+            if f > tf.frame:  # stale frames after the resume point
+                _remove_retry(p)
+        disk = _DiskWatch(self.folder, (self.vdb_dir,))
+        path = os.path.join(self.vdb_dir, f"openbillow_{tf.frame:04d}.vdb")
+        if start is None:
+            path = write_frame(tf, nz, self.vdb_dir, tf.frame)
+            disk.frame([path])
+        self.set_status(frame=tf.frame, last_vdb=os.path.relpath(path, self.folder)
+                        if os.path.exists(path) else None)
+        times, first = [], tf.frame
+        while tf.frame < f1:
+            if os.path.exists(self.cancel_path):
+                return self.cancel(tf, hasher, log)
+            t0 = time.perf_counter()
+            steps0, iters0 = tf.steps, tf.iters
+            tf.step_frame()
+            sec = time.perf_counter() - t0
+            t_out = time.perf_counter()
+            path = write_frame(tf, nz, self.vdb_dir, tf.frame)
+            disk.frame([path])
+            if (tf.frame - f0 + 1) % max(1, args.checkpoint_every) == 0 and tf.frame < f1:
+                self.checkpoint(tf, hasher)
+                disk.checkpoint(os.path.join(self.state_dir, f"state_{tf.frame:04d}.npz"))
+            t_out = time.perf_counter() - t_out
+            times = (times + [sec + t_out])[-10:]
+            spf = sum(times) / len(times)
+            mem = b.memory()
+            used = (mem.total - mem.free - base_used) // 2**20 + estimate.FIXED_MB
+            more, total, free = disk.projection(f1 - tf.frame)
+            self.set_status(frame=tf.frame, last_vdb=os.path.relpath(path, self.folder),
+                            sec_per_frame=round(spf, 3), eta_s=round(spf * (f1 - tf.frame), 1),
+                            vram_peak_mb=max(self.status["vram_peak_mb"], used), disk_mb=disk.used >> 20,
+                            disk_total_mb=total >> 20, disk_free_mb=free >> 20)
+            if (not args.no_disk_check and tf.frame - first >= DISK_CHECK_AFTER and tf.frame < f1
+                    and more > free - DISK_RESERVE):
+                msg = (f"Paused after frame {tf.frame}: the rest of the bake needs about "
+                       f"{more / 2**30:.1f} GB but only {free / 2**30:.1f} GB is free on the cache drive. "
+                       "Free some space, then Resume.")
+                self.checkpoint(tf, hasher)
+                self.set_status(state="cancelled", eta_s=None, message=msg)
+                log(msg)
+                return EXIT_CANCELLED
+            n = tf.steps - steps0
+            log(f"frame {tf.frame}: {n} steps, {(tf.iters - iters0) / max(n, 1):.1f} V-cycles per step, "
+                f"liquid {tf.liquid_volume() * 1e6:.4g} cm^3, {sec:.2f} s, output {t_out:.2f} s")
+        self.checkpoint(tf, hasher)
+        self.set_status(state="done", eta_s=0, message="")
         log("done")
         return EXIT_DONE
 
@@ -656,6 +777,11 @@ def cmd_bake(args):
         lock.release()
 
 
+def is_film(settings):
+    from .thin_film import FilmSettings
+    return isinstance(settings, FilmSettings)
+
+
 def is_liquid(settings):
     from .liquid import LiquidSettings
     return isinstance(settings, LiquidSettings)
@@ -669,6 +795,14 @@ def cmd_estimate(args):
     except (OSError, KeyError, ValueError, TypeError, AttributeError, zipfile.BadZipFile) as e:
         print(f"cannot read bake settings: {e}", file=sys.stderr)
         return EXIT_SETTINGS
+    if is_film(settings):
+        mb = estimate.film_total_mb(settings.shape)
+        out = {"shape": list(settings.shape), "grid_mb": round(estimate.film_bytes(settings.shape) / 2**20, 1),
+               "total_mb": round(mb, 1)}
+        if args.limit_mb is not None:
+            out.update(limit_mb=args.limit_mb, fits=mb <= args.limit_mb)
+        print(json.dumps(out))
+        return EXIT_DONE
     obs = settings.estimate_kwargs()
     res = args.resolution or settings.resolution_max
     out = {"resolution_max": res, "shape": list(estimate.grid_shape(settings.size, res, obs.get("dimensions", 3))),
@@ -691,6 +825,23 @@ def cmd_devices(args):
         return EXIT_DONE
     print(json.dumps({"warp_installed": True, "devices": devs}))
     return EXIT_DONE
+
+
+def cmd_preview(args):
+    """Live preview server (openbillow/preview.py). The protocol owns the original stdout;
+    fd 1 is pointed at stderr so Warp's and CUDA's own messages cannot corrupt it."""
+    from .preview import serve
+    out = os.fdopen(os.dup(1), "wb")
+    sys.stdout.flush()
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    try:
+        b = _pick_backend(args.device, 0, lambda m: print(m, file=sys.stderr))
+    except Exception as e:  # noqa: BLE001
+        out.write((json.dumps({"type": "error", "message": f"no device: {e}"}) + "\n").encode())
+        out.flush()
+        return EXIT_ERROR
+    return serve(b, sys.stdin, out)
 
 
 def cmd_diagnostics(args):
@@ -759,5 +910,7 @@ def main(argv=None):
     sub.add_parser("devices", help="list CUDA devices with memory (JSON)")
     dg = sub.add_parser("diagnostics", help="GPU/Warp facts for support requests (JSON)")
     dg.add_argument("--device", default="")
+    pv = sub.add_parser("preview", help="live preview server: JSON commands on stdin (see openbillow/preview.py)")
+    pv.add_argument("--device", default="")
     args = p.parse_args(argv)
-    return {"bake": cmd_bake, "estimate": cmd_estimate, "devices": cmd_devices, "diagnostics": cmd_diagnostics}[args.cmd](args)
+    return {"preview": cmd_preview, "bake": cmd_bake, "estimate": cmd_estimate, "devices": cmd_devices, "diagnostics": cmd_diagnostics}[args.cmd](args)

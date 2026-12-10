@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.7.0 Early Access (2026-12-12)
+
+Smoke and fire
+- A smoke or fire source smaller than a grid cell always emits. Before, it could sit between the cell
+  centres and the bake came out empty.
+- A source that never adds anything is named when the bake ends, instead of a plain "done".
+- Diffusion fire writes a `soot` grid, and the Candle look glows from it. Re-bake older Diffusion bakes
+  to get it. Presets that rely on it need this version; older versions refuse them.
+- Candle: cooled soot above the flame no longer shows as a bright thread.
+- Ink: a smoke domain can simulate drops of ink in water, in up to eight colours that mix.
+  Ink particles leave through open domain sides.
+- Turbulence: a domain setting that adds swirling detail to smoke, with size, speed and detail.
+- Combustion: Spread lets the flame travel into unlit fuel, Burnt Smoke makes smoke where fuel has
+  burned, and Ignite Core lights a flow from its middle (fireballs).
+- Fuel Texture makes a flow's fuel patchy, so the base of a fire breaks up.
+- Fuel looks for burning Methanol, Ethanol, Isopropyl / Acetone and Kerosene / Gasoline.
+- A gas flow can burn on the surface of a baked liquid (spilled fuel), with a spreading fire front.
+- Live preview: smoke, fire and liquid play in the viewport at low resolution and follow your edits.
+
+Liquid
+- Thin Film: a new mode for puddles a few millimetres thick, which spread, bead and dry up.
+- Liquid Colour: flows of different colours mix in the liquid and on its surface.
+- Relax evens out particle spacing, for smoother surfaces on thick liquids.
+- Thrown liquid falls as one body, and an inflow that touches an obstacle keeps its speed.
+- The volume correction now holds the volume of the visible surface.
+- The liquid surface is shaded smooth.
+- The Splash base preset no longer uses Fast mode, which flattened the splash.
+
+General
+- Real-World Units (domain Settings panel, off by default): smoke buoyancy becomes a multiple of
+  gravity per unit of heat or density, and liquid thickness a kinematic viscosity in m²/s (water
+  0.000001, honey about 0.005), so a scene keeps its look when the domain is resized. Off keeps
+  Blender's behaviour, where the same values rise slower or flow thicker in a bigger domain.
+- Liquid fills the whole domain box: the one-cell wall layer now sits just outside it, so water placed
+  against a closed side no longer loses that layer (a dam column at 64 cells kept 90-95 % of its
+  volume, now 100-107 %). New bakes only; re-bake older liquid bakes to get it.
+- Wall Contact now works with the Fast (Union) mesher too: the surface reaches walls and glass
+  instead of rounding off in front of them. Older Union bakes keep their look.
+- Liquid bakes about 2x faster on the GPU (dam at 128: 82 to 39 ms per frame): the pressure solver's
+  multigrid rebuild runs on the GPU and no longer forces a graph recapture every substep.
+
 ## 0.6.2 Early Access (2026-12-05)
 
 - Any preset that is not one of the free base presets (Scene Pack presets, or a file copied into the

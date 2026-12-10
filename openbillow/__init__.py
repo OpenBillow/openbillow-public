@@ -9,7 +9,7 @@ extension, in the site-packages folder the add-on passes in OPENBILLOW_DEPS
 import os
 import sys
 
-__version__ = "0.6.2-early-access"
+__version__ = "0.7.0-early-access"
 
 # One BLAS thread (CODE-LIQ-023). The only BLAS work is the small coarsest-level inverse of the pressure
 # solve, which one thread does as fast. In a container with a CPU quota (cloud pods) OpenBLAS starts a
