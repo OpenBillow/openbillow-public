@@ -79,7 +79,11 @@ class OPENBILLOW_OT_install_warp(Operator):
 
 def register():
     bpy.utils.register_class(OPENBILLOW_OT_install_warp)
+    bpy.types.WindowManager.openbillow_deps_dir = bpy.props.StringProperty(
+        name="GPU Engine Folder", get=lambda self: deps_dir(),
+        description="Copy Warp into this folder on a computer without internet, then restart Blender")
 
 
 def unregister():
+    del bpy.types.WindowManager.openbillow_deps_dir
     bpy.utils.unregister_class(OPENBILLOW_OT_install_warp)

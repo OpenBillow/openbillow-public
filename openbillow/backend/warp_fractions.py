@@ -153,8 +153,9 @@ def _face_vel(v: wp.array3d(dtype=wp.vec3), c: int, p: wp.vec3i):
 
 @wp.kernel
 def _wall_bcs_frac_kernel(flags: wp.array3d(dtype=wp.int32), vel: wp.array3d(dtype=wp.vec3),
-                          out: wp.array3d(dtype=wp.vec3), phi: wp.array3d(dtype=wp.float32)):
-    """KnSetWallBcsFrac (no obvel, boundaryWidth 0): on faces touching an OBSTACLE
+                          out: wp.array3d(dtype=wp.vec3), phi: wp.array3d(dtype=wp.float32),
+                          obvel: wp.array3d(dtype=wp.vec3), use_obvel: int):
+    """KnSetWallBcsFrac (boundaryWidth 0; obvel, not in Mantaflow: relative to the moving obstacle): on faces touching an OBSTACLE
     cell, remove the component of the interpolated face velocity along the
     normalised phiObs gradient at the face. Reads `vel`, writes `out`."""
     i, j, k = wp.tid()
@@ -187,8 +188,35 @@ def _wall_bcs_frac_kernel(flags: wp.array3d(dtype=wp.int32), vel: wp.array3d(dty
                     dphi[d] = phi1 - phi2
             n = _normalize(dphi)
             vm = _face_vel(vel, c, p)
-            r[c] = vm[c] - wp.dot(n, vm) * n[c]
+            if use_obvel != 0:
+                r[c] = vm[c] - wp.dot(n, vm - _face_vel(obvel, c, p)) * n[c]
+            else:
+                r[c] = vm[c] - wp.dot(n, vm) * n[c]
     out[i, j, k] = r
+
+
+@wp.kernel
+def _fill_cut_cells_kernel(flags: wp.array3d(dtype=wp.int32), frac: wp.array3d(dtype=wp.vec3),
+                           phi_obs: wp.array3d(dtype=wp.float32)):
+    """CODE-LIQ-039: a cut cell (centre inside the obstacle, some face open) next to liquid is liquid.
+    As EMPTY (Mantaflow) it is air at p = 0 inside the wall: liquid flows in and is lost. Reads only
+    neighbours with their centre outside, which this kernel never writes."""
+    i, j, k = wp.tid()
+    if not _interior(i, j, k, flags.shape[0], flags.shape[1], flags.shape[2]):
+        return
+    f = flags[i, j, k]
+    if phi_obs[i, j, k] >= 0.0 or (f & EMPTY) == 0 or (f & (OPEN_SIDE | OBSTACLE)) != 0:
+        return
+    wet = False
+    for c in range(3):
+        a = wp.vec3i(i, j, k) - _unit(c)
+        b = wp.vec3i(i, j, k) + _unit(c)
+        if frac[i, j, k][c] > 0.0 and _ph(phi_obs, a) >= 0.0 and (flags[a[0], a[1], a[2]] & FLUID) != 0:
+            wet = True
+        if frac[b[0], b[1], b[2]][c] > 0.0 and _ph(phi_obs, b) >= 0.0 and (flags[b[0], b[1], b[2]] & FLUID) != 0:
+            wet = True
+    if wet:
+        flags[i, j, k] = (f & ~EMPTY) | FLUID
 
 
 class FractionsMixin:
@@ -209,10 +237,14 @@ class FractionsMixin:
                           int(phi_in is not None), int(phi_out is not None), int(boundary_width)],
                   device=self.device)
 
-    def _set_wall_bcs_frac(self, flags, vel, phi_obs):
+    def fill_cut_cells(self, flags, fractions, phi_obs):
+        wp.launch(_fill_cut_cells_kernel, dim=flags.shape, inputs=[flags, fractions, phi_obs], device=self.device)
+
+    def _set_wall_bcs_frac(self, flags, vel, phi_obs, obvel=None):
         tmp = getattr(self, "_frac_tmp", None)
         if tmp is None or tmp.shape != vel.shape:
             tmp = self._frac_tmp = self._new(vel.shape, wp.vec3)
-        wp.launch(_wall_bcs_frac_kernel, dim=flags.shape, inputs=[flags, vel, tmp, phi_obs],
+        wp.launch(_wall_bcs_frac_kernel, dim=flags.shape, inputs=[flags, vel, tmp, phi_obs, self._dummy_vec if obvel is None else obvel,
+                          int(obvel is not None)],
                   device=self.device)
         wp.copy(vel, tmp)

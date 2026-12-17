@@ -314,7 +314,14 @@ class DomainSettings(GuideSettings):
     cg_accuracy: float = 1e-3
     # CLASSIC = Blender/Mantaflow's step; HIGH = advection-reflection (Zehnder et al. 2018):
     # keeps more swirl and detail for a second pressure solve and one more velocity grid.
+    # CODE-GAS-060: the faces of a moving obstacle carry its full speed. Off (Blender): half of it.
+    obstacle_full_speed: bool = True
     quality: str = "CLASSIC"
+    # CODE-GAS-059 (High Quality only; off: as Blender). Vorticity acts on swirls of a few cells
+    # instead of on the cell noise, and the MacCormack correction is taken back a little where that noise
+    # builds up: with Vorticity, and at a CFL below 4 (many small steps lose less, so grain piled up).
+    # Vorticity 0 at CFL 4 and up is unchanged.
+    grain_fix: bool = True
     # 3, or 2 = world X-Z plane: a 3-cell slab in Y at the domain's Y centre
     # (Y size ignored, y sides always walls).
     dimensions: int = 3
@@ -761,7 +768,9 @@ class SmokeSolver(_FrameStepper):
         self.lock_dt = bool(st["lock_dt"])
         self.time_total = np.float32(st["time_total"] if "time_total" in st else
                                      (self.frame - self.frame_start + 1) * self.frame_length)
-        if self.fire:
+        if self.combustion:  # fix by Jackson Hayes (github.com/jacksonhvisuals), from their OpenBillow fork
+            b.update_flame_temperature(self.heat, self.flame, self.s.flame_ignition, self.s.flame_max_temp)
+        elif self.fire:
             b.update_flame(self.react, self.flame)
         if self.noise:
             self.noise.load_state(st)
@@ -866,7 +875,8 @@ class SmokeSolver(_FrameStepper):
         b = self.b
         rasterize_moving_obstacles(self, self.phi_obs_moving, 9999.0, t, dt)
         # Extrapolated with the moving levelset before the static join, as Blender.
-        b.obstacle_velocity(self.phi_obs_moving, self.obvel_c, self.num_obs, self.obvel)
+        b.obstacle_velocity(self.phi_obs_moving, self.obvel_c, self.num_obs, self.obvel,
+                            full_speed=self.s.obstacle_full_speed)
         if self.phi_obs_static is not None:
             b.copy(self.phi_obs, self.phi_obs_static)
             b.join(self.phi_obs, self.phi_obs_moving)
@@ -931,13 +941,13 @@ class SmokeSolver(_FrameStepper):
                     b.mirror_slab(g)
         if self.vel_pre is None:
             self._advect_scalars(dt)
-            b.advect_velocity(flags, vel, dt)
+            b.advect_velocity(flags, vel, dt, strength=self._advect_strength()[1])
             self._after_advect()
             self._add_forces(t, dt, scale, forces)
             return self._project(True)
         # Advection-reflection: half step and forces, project, scalars through the
         # projected midpoint velocity, reflect, second half step, project again.
-        b.advect_velocity(flags, vel, 0.5 * dt)
+        b.advect_velocity(flags, vel, 0.5 * dt, strength=self._advect_strength()[1])
         if not self.domain_closed:  # outflow flags as the final solve sees them, else the MG levels rebuild
             b.reset_outflow(flags, self.density)
         if self.dim2:
@@ -948,29 +958,54 @@ class SmokeSolver(_FrameStepper):
         it1, _ = self._project(False)
         self._advect_scalars(dt)
         b.reflect(vel, self.vel_pre)
-        b.advect_velocity(flags, vel, 0.5 * dt, field=self.vel_pre)
+        b.advect_velocity(flags, vel, 0.5 * dt, strength=self._advect_strength()[1], field=self.vel_pre)
         b.copy(vel, self.vel_pre)
         self._after_advect()
         it, pd = self._project(True)
         return it1 + it, pd
 
+    VORTICITY_SMOOTH = 4   # 1-2-1 blurs of the curl
+
+    def _advect_strength(self) -> tuple[float, float]:
+        """MacCormack strength for (scalars, velocity); 1 = Mantaflow's. Tuned on a fast smoke burst
+        at 128 against the same burst at 256 (CODE-GAS-059)."""
+        s = self.s
+        if not s.grain_fix or s.quality != "HIGH":
+            return 1.0, 1.0
+        steps = 0.1 * min(max((4.0 - s.cfl) / 3.0, 0.0), 1.0)
+        vort = min(s.vorticity / 0.2, 1.0)
+        return 1.0 - max(steps, 0.1 * vort), 1.0 - max(steps, 0.2 * vort)
+
+    def _vorticity(self, scale: float) -> None:
+        b, s, flags, vel = self.b, self.s, self.flags, self.vel
+        smooth = self.VORTICITY_SMOOTH if s.grain_fix and s.quality == "HIGH" and s.vorticity else 0
+        flames = self.fire and not self.diffusion
+        if s.vorticity and (smooth or not flames):
+            b.vorticity_confinement(flags, vel, s.vorticity * scale, smooth=smooth)
+        if flames:
+            # Flame vorticity: per-cell strength fuel * flame_vorticity * scale,
+            # applied even when the domain vorticity is 0.
+            b.vorticity_confinement(flags, vel, 0.0 if smooth else s.vorticity * scale, self.fuel,
+                                    s.flame_vorticity * scale)
+
     def _advect_scalars(self, dt: float) -> None:
         b, flags, vel = self.b, self.flags, self.vel
+        k = self._advect_strength()[0]
         if self.diffusion:  # species and density conservatively (heat follows Y_P); smoke as usual
             dt_s = dt / self.frame_length_unscaled / self.s.fps
             b.mixfrac_transport(self.mixfrac, flags, vel, self.fuel, self.react, self.heat, dt_s)
-            b.advect(flags, vel, self.density, dt)
-            b.advect(flags, vel, self.soot, dt)
+            b.advect(flags, vel, self.density, dt, strength=k)
+            b.advect(flags, vel, self.soot, dt, strength=k)
             b.mixfrac_soot(self.mixfrac, flags, self.fuel, self.react, self.soot, dt_s)
             return
         if not self.ink:  # ink: the particles carry the density
-            b.advect(flags, vel, self.density, dt)
-        b.advect(flags, vel, self.heat, dt)
+            b.advect(flags, vel, self.density, dt, strength=k)
+        b.advect(flags, vel, self.heat, dt, strength=k)
         if self.fire:
-            b.advect(flags, vel, self.fuel, dt)
-            b.advect(flags, vel, self.react, dt)
+            b.advect(flags, vel, self.fuel, dt, strength=k)
+            b.advect(flags, vel, self.react, dt, strength=k)
         if self.flame_front:
-            b.advect(flags, vel, self.phi_flame, dt)
+            b.advect(flags, vel, self.phi_flame, dt, strength=k)
 
     def _flame_front_step(self, dt: float, dt_seconds: float) -> None:
         """FLAME_FRONT in place of `combust`: burn the level-set fuel core, heat, smoke and
@@ -995,13 +1030,7 @@ class SmokeSolver(_FrameStepper):
 
     def _add_forces(self, t: float, dt: float, scale: float, forces: bool) -> None:
         b, s, flags, vel = self.b, self.s, self.flags, self.vel
-        if self.fire and not self.diffusion:
-            # Flame vorticity: per-cell strength fuel * flame_vorticity * scale,
-            # applied even when the domain vorticity is 0.
-            b.vorticity_confinement(flags, vel, s.vorticity * scale, self.fuel,
-                                    s.flame_vorticity * scale)
-        elif s.vorticity:
-            b.vorticity_confinement(flags, vel, s.vorticity * scale)
+        self._vorticity(scale)
         if s.turbulence:
             b.turbulence(flags, vel, self.density, s.turbulence * self.scale_acc * dt,
                          s.turbulence_size / self.dx, t / s.fps * s.turbulence_speed,

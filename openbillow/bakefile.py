@@ -25,7 +25,11 @@ from .liquid import LiquidFlow, LiquidSettings
 from .solver import ANIM_FIELDS, DomainSettings, MeshFlow, MeshGuide, MeshObstacle
 from .thin_film import FilmSettings, FilmSource
 
-SCHEMA = 48  # 48: gas ink_outflow (CODE-GAS-057; older bakes read False, ink piles up at open sides).
+SCHEMA = 51  # 51: liquid obstacle_full_speed, settle_spray, fractions_fix (CODE-LIQ-038, 039),
+# gas obstacle_full_speed (CODE-GAS-060), grain_fix (CODE-GAS-059; older bakes read False, as Blender).
+# 50: liquid max_air_void_cells (CODE-LIQ-035; older bakes read 0, off).
+# 49: liquid min_island_cells (CODE-LIQ-036; older bakes read 0, off).
+# 48: gas ink_outflow (CODE-GAS-057; older bakes read False, ink piles up at open sides).
 # 47: gas flow ink_colour (CODE-GAS-056; older bakes read 0, one colour).
 # 46: DIFFUSION writes and checkpoints the `soot` grid (no new settings; older checkpoints lack it).
 # 45: gas use_ink and ink_* (CODE-GAS-055; older bakes read ink off).
@@ -247,6 +251,10 @@ def read_bake(folder: str) -> tuple[DomainSettings | LiquidSettings | FilmSettin
         dom["initial_velocity_grid"] = False  # before 32 initial velocity reached only the particles
     if doc.get("schema", 0) < 36 and dtype == "LIQUID":
         dom["inflow_feed"] = False  # before 36 obstacle faces next to an inflow stayed closed
+    if doc.get("schema", 0) < 51 and dtype == "GAS":
+        dom["obstacle_full_speed"] = dom["grain_fix"] = False
+    if doc.get("schema", 0) < 51 and dtype == "LIQUID":
+        dom["obstacle_full_speed"] = dom["settle_spray"] = dom["fractions_fix"] = False  # before 51 as Blender
     if (doc.get("schema", 0) < 17 and dom.get("mesh_generator") == "ANISOTROPIC"
             and abs(dom.get("mesh_particle_radius", 2.0) - 2.0) < 1e-4):
         dom["mesh_particle_radius"] = 1.1447  # before 17 High Quality ignored it and looked like this

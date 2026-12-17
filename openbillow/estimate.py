@@ -54,7 +54,7 @@ NOISE_TILE_BYTES = 128 ** 3 * 12
 # 20 B sort pairs; the per-frame samples above cannot see that transient (re-measure
 # with Warp's get_mempool_used_mem_high). Afterwards _compact shrinks the capacity to
 # about 1.25x the live count (CODE-LIQ-002).
-PER_CELL_LIQUID = 190
+PER_CELL_LIQUID = 202  # + 12 for settle_spray (CODE-LIQ-038)
 PER_CELL_LIQUID_APIC = 166
 # APIC: a fixed part that does not grow with the grid (64^3 dam measured 27.1 MB against 23.7
 # per-cell, 2026-12-05; at 192^3 the per-cell figure is already 6 % over).
@@ -74,6 +74,8 @@ PER_CELL_ANISO_MESH = 18
 # and a position/flag copy with up to one ghost each (2 x 16 B), on 1.25 x the live count, plus
 # the mesh index sort pairs for the ghosts; ~0.3 live particles per domain cell, counted not measured.
 PER_CELL_WALL_CONTACT = 20
+# Enclosed air fill (max_air_void_cells, CODE-LIQ-035): an int32 label per mesh cell.
+PER_MESH_CELL_VOIDS = 4
 # Liquid colour (CODE-LIQ-030), counted: flow colour + flow level set (16 B), the interior colour
 # and its weight (16 B), the fixed-point splat (32 B), colour/mask and dilation ping-pong (32 B),
 # the advection scratch (32 B); 12 B per particle slot on about 0.3 x 1.25 live particles per cell.
@@ -92,7 +94,7 @@ SND_PARTICLES_PER_CELL = 16
 SND_SCALE_BOOST = 1.45
 # Viscosity (ViscositySolver, counted): 7 volume grids + vec3 x, r, s, tmp.
 PER_CELL_VISCOSITY = 76
-PER_CELL_VISCOSITY_COUPLED = 24  # High Quality solve on top of that: vec3 inverse diagonal, z
+PER_CELL_VISCOSITY_COUPLED = 64  # High Quality solve on top of that: vec3 inverse diagonal, z, z2; int32 mask, scan, active list; multigrid levels (about 16)
 PER_CELL_DIFFUSION = 48
 PER_CELL_FRACTIONS = 24   # face fractions + KnSetWallBcsFrac's temp (two vec3)
 PER_CELL_FORCES = 12      # the force-field grid (one vec3)
@@ -158,7 +160,7 @@ def estimate_bytes(size, resolution_max, has_obstacles=False, moving_obstacles=F
                    secondary=False, particle_scale=1, viscosity=False, viscosity_coupled=False, diffusion=False,
                    force_fields=False, dimensions=3, fractions=False, guiding=False, combustion=False, flame_front=False,
                    gas_viscosity=False, mixture_fraction=False,
-                   high_quality=False, snd_multiple=False, aniso_mesh=False, wall_contact=False,
+                   high_quality=False, snd_multiple=False, aniso_mesh=False, wall_contact=False, air_voids=False,
                    initial_velocity=False, flow_levelsets=0, guide_cells=0, wall_pad=(0, 0, 0),
                    liquid_source_bytes=0, colour=False, ink=None):
     """Bytes the solver allocates on the device (excluding the context).
@@ -172,7 +174,7 @@ def estimate_bytes(size, resolution_max, has_obstacles=False, moving_obstacles=F
     of it; gas_viscosity=True with either: its viscosity solve.
     high_quality=True: gas quality HIGH (ignored for liquid). aniso_mesh=True: liquid meshed
     with the High Quality (anisotropic) generator. wall_contact=True: mesh_wall_contact on (any generator;
-    Union since schema 31). initial_velocity=True: a flow has an initial
+    Union since schema 31). air_voids=True: max_air_void_cells > 0. initial_velocity=True: a flow has an initial
     velocity; flow_levelsets (0-3): the extra liquid flow level sets; guide_cells: cell count of the parent's
     guide grid for a domain-guided bake (0: assume the same as this domain). wall_pad (liquid):
     extra cells per axis from walls_outside (CODE-LIQ-027), wall layers on the closed sides.
@@ -193,7 +195,7 @@ def estimate_bytes(size, resolution_max, has_obstacles=False, moving_obstacles=F
                         + (PER_CELL_GUIDING if guiding else 0) + (PER_CELL_INVEL if initial_velocity else 0)
                         + PER_CELL_FLOW_PHI * max(0, min(3, int(flow_levelsets)))
                         + particles_per_cell * (PER_PARTICLE_APIC if apic else PER_PARTICLE)
-                        + PER_MESH_CELL * max(1, int(mesh_scale)) ** 3
+                        + (PER_MESH_CELL + (PER_MESH_CELL_VOIDS if air_voids else 0)) * max(1, int(mesh_scale)) ** 3
                         + (PER_CELL_ANISO_MESH if aniso_mesh else 0)
                         + (PER_CELL_WALL_CONTACT if wall_contact else 0)
                         + (PER_CELL_COLOUR if colour else 0)

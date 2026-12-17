@@ -208,18 +208,18 @@ def _resolution(ds):
 
 def _scene_state(scene, dom):
     """-> (live flow values per flow, signature of everything else the export reads)."""
-    flows = ops.scene_objects(scene, "FLOW")
+    flows = ops.domain_objects(scene, dom, "FLOW")
     liquid = _liquid(dom)
     live = [_flow_live(o, liquid) for o in flows]
     ds = dom.openbillow.domain
-    guides = (ops.scene_objects(scene, "GUIDE")
+    guides = (ops.domain_objects(scene, dom, "GUIDE")
               if ds.use_guide and ds.guide_source == "EFFECTOR" else [])
     static = (
         _ob_key(dom),
         tuple((_ob_key(o), repr(_flow_kw(liquid, o)) if lv is None else None)
               for o, lv in zip(flows, live)),
         tuple((_ob_key(o), repr(export.obstacle_kw(o.openbillow.obstacle)))
-              for o in ops.scene_objects(scene, "OBSTACLE")),
+              for o in ops.domain_objects(scene, dom, "OBSTACLE")),
         tuple((_ob_key(o), repr(export.guide_kw(o.openbillow.guide))) for o in guides),
         tuple(_ob_key(o) for o in ops.scene_fields(scene)),
         repr(export.weights_kw(ds.effector_weights)),
@@ -231,14 +231,14 @@ def _scene_state(scene, dom):
 def _export(context, dom):
     """Write the scene to the preview folder (same export as a bake) and load it."""
     sc, ds = context.scene, dom.openbillow.domain
-    flows, obstacles = ops.scene_objects(sc, "FLOW"), ops.scene_objects(sc, "OBSTACLE")
+    flows, obstacles = ops.domain_objects(sc, dom, "FLOW"), ops.domain_objects(sc, dom, "OBSTACLE")
     if not flows:
-        raise export.ExportError("No Flow objects in the scene")
+        raise export.ExportError(ops.no_flows_error(dom))
     f0, f1 = ops.frame_range(sc, ds)
     liquid = _liquid(dom)
     dkw = (export.liquid_domain_kw if liquid else export.domain_kw)(sc, ds)
     dkw.update(ops.guide_kw(sc, dom, f0, f1))
-    guides = (ops.scene_objects(sc, "GUIDE")
+    guides = (ops.domain_objects(sc, dom, "GUIDE")
               if ds.use_guide and ds.guide_source == "EFFECTOR" else [])
     _st["exporting"] = True  # the export steps through sub-frames: keep the handlers out
     try:

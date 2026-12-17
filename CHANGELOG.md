@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.8.0 Early Access (2026-12-17)
+
+**Scenes baked again can look different from 0.7.0.** This version corrects how liquid keeps its volume and
+how moving obstacles push smoke and liquid. Bakes you already have stay as they are, and a bake already
+started continues with its old behaviour. If a shot is finished, keep its bake.
+
+Scenes with more than one domain
+- Collections (Domain): a domain can take its Flow objects, and its Obstacle and Guide objects, from a
+  collection, so several domains in one scene no longer share every source. Empty uses the whole scene,
+  as before.
+
+Smoke and fire
+- A moving obstacle now pushes smoke at its full speed (it was half, as in Blender, so much of the smoke
+  it met vanished into it). Scenes with moving obstacles look different when baked again.
+- High Quality: Vorticity adds curls instead of grain in fast smoke, and a CFL Number below 4 no longer
+  makes the smoke grainier. Scenes with Vorticity 0 and CFL Number 4 or more are unchanged.
+  The new *Smooth Curls* switch (Domain > Settings, under Vorticity, on by default) turns this off for
+  smoke that should break into round, billowing puffs as before.
+
+- A Combustion bake that is stopped and continued rebuilds its flame from the temperature, as an unbroken
+  bake does. Found and fixed by Jackson Hayes ([jacksonhvisuals](https://github.com/jacksonhvisuals)) in
+  their [fork of OpenBillow](https://github.com/jacksonhvisuals/openbillow-public). Thank you.
+
+Liquid
+- High Quality viscosity is much faster: a honey pour that took 44 minutes now takes about 4.
+- Fill Air Pockets (Liquid > Mesh): fills closed air bubbles inside the liquid mesh up to a chosen size.
+  Off by default.
+- Remove Small Islands (Liquid > Mesh): loose pieces of liquid smaller than this many simulation cells
+  are deleted once per frame, so a stray drop that breaks off a pour does not fall and land as a lone blob.
+  Off by default.
+- Wet Surface (Obstacle): leaves a thin tinted film where the liquid has been, draining away over a set
+  time (the coating on a swirled wine glass). Render only; Bake Wet Surfaces packs it so any frame
+  renders on its own. Presets can carry it.
+- Pouring and splashing keep their volume. A moving obstacle now pushes the liquid at its full speed
+  (it was half, as in Blender, so a tilted bottle swallowed part of its contents), and spray that lands
+  settles into the pool instead of being filled up into extra liquid. Liquid scenes look different from
+  0.7.0 when baked again.
+- Fractions no longer drains a glass or bottle into its own walls.
+
+General
+- Offline install: the README named a folder the installed add-on does not read. It now gives the right
+  one, and the panel shows it while Online Access is off.
+
 ## 0.7.0 Early Access (2026-12-12)
 
 Smoke and fire

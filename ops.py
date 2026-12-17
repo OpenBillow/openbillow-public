@@ -40,6 +40,23 @@ def scene_objects(scene, role):
     return [o for o in scene.objects if o.type == "MESH" and o.openbillow.role == role]
 
 
+def domain_objects(scene, dom, role):
+    """The Flow, Obstacle or Guide objects domain `dom` uses: all in the scene, or only those in its
+    Flow / Obstacle Collection (nested collections included) when one is set (CODE-ADD-050)."""
+    d = dom.openbillow.domain
+    col = d.flow_collection if role == "FLOW" else d.obstacle_collection
+    obs = scene_objects(scene, role)
+    if col is None:
+        return obs
+    inside = set(col.all_objects)
+    return [o for o in obs if o in inside]
+
+
+def no_flows_error(dom):
+    col = dom.openbillow.domain.flow_collection
+    return f"No Flow objects in the collection '{col.name}'" if col else "No Flow objects in the scene"
+
+
 def bake_folder(ob):
     d = ob.openbillow.domain.cache_dir.strip()
     if not d:
@@ -119,13 +136,13 @@ def _flow_volume(o, exact=False):
 
 
 def estimate_args(scene, ob, exact=False):
-    """Keyword extras for estimate.* for domain `ob` and the scene's flows/obstacles."""
+    """Keyword extras for estimate.* for domain `ob` and its flows/obstacles."""
     from .openbillow import estimate
     d = ob.openbillow.domain
-    obs = scene_objects(scene, "OBSTACLE")
+    obs = domain_objects(scene, ob, "OBSTACLE")
     kw = dict(has_obstacles=bool(obs), moving_obstacles=any(_moves(o) for o in obs),
               force_fields=bool(scene_fields(scene)))
-    flows = scene_objects(scene, "FLOW")
+    flows = domain_objects(scene, ob, "FLOW")
     if d.domain_type == "LIQUID":
         vol = sum(_flow_volume(o, exact) for o in flows if o.openbillow.flow.behavior == "GEOMETRY")
         dx, dy, dz = domain_size(ob)
@@ -138,6 +155,7 @@ def estimate_args(scene, ob, exact=False):
                 "snd_multiple": d.sndparticle_sampling == "MULTIPLE" and d.quality != "CLASSIC",
                 "aniso_mesh": d.mesh_generator == "ANISOTROPIC",
                 "wall_contact": d.mesh_wall_contact, "colour": d.use_liquid_colour,
+                "air_voids": d.max_air_void_cells > 0,
                 # walls_outside (CODE-LIQ-027): one wall layer (two with fractions) per closed side
                 "wall_pad": tuple((2 if d.use_fractions else 1) * (getattr(d, f"use_collision_border_{lo}")
                                                                  + getattr(d, f"use_collision_border_{hi}"))
@@ -370,6 +388,11 @@ def _liquid_mesh(ob, vo):
     if j != i + 1:
         mo.modifiers.move(j, i + 1 if j > i else i)
     _liquid_colour(mo, vo, d)
+    try:  # CODE-ADD-035: films follow the (new) liquid mesh; their cache is baked by the Wet Surface button
+        from . import wet_surface
+        wet_surface.sync_scene(bpy.context.scene, liquid=mo, domain=ob)
+    except Exception as e:
+        print("OpenBillow: wet surface update failed:", e)
 
 
 def _liquid_colour(mo, vo, d):
@@ -592,10 +615,10 @@ def _look_args(ob):
     if not candle:
         from .export import _fuel_look
         return {"candle": False, "wick_z": 0.0, "fuel": _fuel_look(d)}
-    # The highest Candle Wick tip in the scene (CODE-ADD-034), else the domain's bottom face.
+    # The highest Candle Wick tip of this domain (CODE-ADD-034), else the domain's bottom face.
     tips = [(o.matrix_world.translation.z + o.openbillow.flow.wick_length, o.matrix_world.translation.x,
              o.matrix_world.translation.y)
-            for o in scene_objects(bpy.context.scene, "FLOW") if o.openbillow.flow.use_wick]
+            for o in domain_objects(bpy.context.scene, ob, "FLOW") if o.openbillow.flow.use_wick]
     if tips:
         z, x, y = max(tips)
         return {"candle": True, "wick_z": z, "wick_xy": (x, y)}
@@ -946,7 +969,7 @@ class _BakeBase(_DomainOp):
         sc, dom = context.scene, domain_of(context)
         ds = dom.openbillow.domain
         liquid = ds.domain_type == "LIQUID"
-        flows, obstacles = scene_objects(sc, "FLOW"), scene_objects(sc, "OBSTACLE")
+        flows, obstacles = domain_objects(sc, dom, "FLOW"), domain_objects(sc, dom, "OBSTACLE")
         if is_film(dom):
             return self._film(context, sc, dom, ds, flows)
         est = estimate_args(sc, dom, exact=True)
@@ -961,11 +984,11 @@ class _BakeBase(_DomainOp):
                 raise export.ExportError(f"Estimated {total:.0f} MB exceeds the {limit:.0f} MB limit; "
                                          f"largest resolution that fits: {fit}")
             if not flows:
-                raise export.ExportError("No Flow objects in the scene")
+                raise export.ExportError(no_flows_error(dom))
             f0, f1 = frame_range(sc, ds)
             dkw = (export.liquid_domain_kw if liquid else export.domain_kw)(sc, ds)
             dkw.update(guide_kw(sc, dom, f0, f1))
-            guides = scene_objects(sc, "GUIDE") if ds.use_guide and ds.guide_source == "EFFECTOR" else []
+            guides = domain_objects(sc, dom, "GUIDE") if ds.use_guide and ds.guide_source == "EFFECTOR" else []
             with _results_unevaluated(dom):
                 export.export_bake(
                     folder, sc, dom,
@@ -1002,7 +1025,7 @@ class _BakeBase(_DomainOp):
                 raise export.ExportError(f"Estimated {total:.0f} MB exceeds the {limit:.0f} MB limit; "
                                          "use a larger Floor Cell Size or a smaller domain")
             if not flows:
-                raise export.ExportError("No Flow objects in the scene")
+                raise export.ExportError(no_flows_error(dom))
             f0, f1 = frame_range(sc, ds)
             with _results_unevaluated(dom):
                 export.export_bake(folder, sc, dom, [(o, export.film_flow_kw(o.openbillow.flow)) for o in flows],
@@ -1345,8 +1368,27 @@ class OPENBILLOW_OT_reset_look(Operator):
         return {"FINISHED"}
 
 
+class OPENBILLOW_OT_wet_bake(Operator):
+    bl_idname = "openbillow.wet_bake"
+    bl_label = "Bake Wet Surfaces"
+    bl_description = ("Build the wet-surface films of every obstacle with Wet Surface on and bake their film over the "
+                      "scene's frame range (packed in the .blend), so any frame renders on its own, e.g. on a render farm. "
+                      "Run it after the liquid bake")
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        from . import wet_surface
+        films = wet_surface.sync_scene(context.scene)
+        if not films:
+            self.report({"WARNING"}, "No obstacle with Wet Surface on, or no baked liquid yet")
+            return {"CANCELLED"}
+        wet_surface.bake(context, films)
+        self.report({"INFO"}, f"Baked {len(films)} wet surface{'s' * (len(films) > 1)}")
+        return {"FINISHED"}
+
+
 _classes = (OPENBILLOW_OT_reset_look, OPENBILLOW_OT_bake, OPENBILLOW_OT_resume, OPENBILLOW_OT_cancel, OPENBILLOW_OT_free,
-            OPENBILLOW_OT_detect_gpu, OPENBILLOW_OT_set_role, OPENBILLOW_OT_import_particles)
+            OPENBILLOW_OT_detect_gpu, OPENBILLOW_OT_set_role, OPENBILLOW_OT_import_particles, OPENBILLOW_OT_wet_bake)
 
 
 def _volume_behind(ob, st):

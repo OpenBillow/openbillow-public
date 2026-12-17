@@ -92,6 +92,8 @@ class OPENBILLOW_PT_main(Panel):
                     row.operator("openbillow.install_warp", icon="IMPORT")
                     if not bpy.app.online_access:
                         box.label(text="Online access is off (Preferences > System > Network).", icon="ERROR")
+                        box.label(text="Offline install (see the README) goes in this folder:")
+                        box.prop(context.window_manager, "openbillow_deps_dir", text="")
                 if st["state"] == "error":
                     box.label(text=st["msg"])
             box.label(text="The first bake compiles GPU kernels and takes longer.")
@@ -273,6 +275,10 @@ class OPENBILLOW_PT_domain_physics(_Panel):
         for p in ("time_scale", "cfl_condition", "timesteps_min", "timesteps_max", "real_units") + (
                 () if liquid else ("alpha", "beta", "vorticity")) + ("samples_per_frame",):
             col.prop(d, p)
+            if p == "vorticity":
+                sub = col.column()
+                sub.active = d.quality == "HIGH" and d.vorticity > 0.0
+                sub.prop(d, "smooth_curls")
         if not liquid:
             col = lay.column(heading="Turbulence")
             col.prop(d, "turbulence")
@@ -407,6 +413,8 @@ class OPENBILLOW_PT_domain_liquid(_Panel):
                 col.prop(d, p)
         col.prop(d, "mesh_smoothen_final")
         col.prop(d, "mesh_wall_contact")
+        col.prop(d, "min_island_cells")
+        col.prop(d, "max_air_void_cells")
 
 
 class OPENBILLOW_PT_domain_secondary(_Panel):
@@ -586,11 +594,29 @@ class OPENBILLOW_PT_domain_guides(_Panel):
             col.prop(d, "guide_parent")
             if d.guide_parent is not None:
                 col.label(text=f"Bake '{d.guide_parent.name}' first, then this domain", icon="INFO")
-        elif not ops.scene_objects(context.scene, "GUIDE"):
+        elif not ops.domain_objects(context.scene, ob, "GUIDE"):
             col.label(text="No Guide objects: the flow is only slowed down", icon="ERROR")
         kids = ops.guide_children(context.scene, ob)
         if kids:
             lay.label(text="Guides " + ", ".join(k.name for k in kids) + " (writes its velocity)", icon="LINKED")
+
+
+class OPENBILLOW_PT_domain_collections(_Panel):
+    bl_label = "Collections"
+    bl_parent_id = "OPENBILLOW_PT_domain"
+    role = "DOMAIN"
+
+    def draw(self, context):
+        ob = context.object
+        d = ob.openbillow.domain
+        lay = self.layout
+        lay.use_property_split = True
+        col = lay.column()
+        col.prop(d, "flow_collection")
+        if d.flow_collection is not None and not ops.domain_objects(context.scene, ob, "FLOW"):
+            col.label(text="No Flow objects in this collection", icon="ERROR")
+        if not ops.is_film(ob):  # a thin film has no obstacles
+            col.prop(d, "obstacle_collection")
 
 
 class OPENBILLOW_PT_domain_borders(_Panel):
@@ -694,6 +720,12 @@ class OPENBILLOW_PT_obstacle(_Panel):
         lay.use_property_split = True
         lay.prop(e, "surface_distance")
         lay.prop(e, "use_plane_init")
+        lay.prop(e, "use_wet_surface")
+        if e.use_wet_surface:
+            col = lay.column()
+            for k in ("wet_colour", "wet_opacity", "wet_thickness", "wet_drain_time"):
+                col.prop(e, k)
+            col.operator("openbillow.wet_bake", icon="MOD_FLUID")
 
 
 class OPENBILLOW_PT_guide(_Panel):
@@ -713,7 +745,7 @@ class OPENBILLOW_PT_guide(_Panel):
 
 _classes = (OPENBILLOW_PT_main, OPENBILLOW_PT_domain, OPENBILLOW_PT_domain_physics, OPENBILLOW_PT_domain_weights,
             OPENBILLOW_PT_domain_liquid, OPENBILLOW_PT_domain_secondary, OPENBILLOW_PT_domain_fire, OPENBILLOW_PT_domain_look, OPENBILLOW_PT_domain_noise,
-            OPENBILLOW_PT_domain_guides, OPENBILLOW_PT_domain_borders, OPENBILLOW_PT_flow, OPENBILLOW_PT_obstacle,
+            OPENBILLOW_PT_domain_guides, OPENBILLOW_PT_domain_collections, OPENBILLOW_PT_domain_borders, OPENBILLOW_PT_flow, OPENBILLOW_PT_obstacle,
             OPENBILLOW_PT_guide)
 
 

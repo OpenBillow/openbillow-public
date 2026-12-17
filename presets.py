@@ -24,7 +24,7 @@ from bpy.types import Operator
 
 from . import ops
 
-FORMAT = 6  # 2: COMBUSTION fire model; 3: FLAME_FRONT; 4: DIFFUSION; 5: flame lit by the `soot` grid, Spread, Burnt Smoke, Ink; 6: Ink with an open side (older add-ons refuse a newer format)
+FORMAT = 7  # 7: captured with 0.8.0 or later, whose solver changed the look of most scenes; older add-ons refuse a newer format
 MATERIALS = "materials.blend"
 INDEX = "index.json"
 SKIP = {"cache_dir", "refresh_vdb", "use_scene_range", "frame_start", "frame_end", "guide_parent", "material",
@@ -178,40 +178,25 @@ def _capture(group):
     return out
 
 
-def _needs_format_6(d):
-    """Ink particles leave through open sides only from the version after 0.7.0 (CODE-GAS-057); before, rising
-    smoke on particles piles up under the open top."""
-    return d.use_ink and not all(getattr(d, "use_collision_border_" + s)
-                                 for s in ("front", "back", "left", "right", "top", "bottom"))
-
-
-def _needs_format_5(d):
-    """The look needs what add-ons before 0.7.0 do not have: the bake's `soot` grid (no flame would show), or
-    Spread / Burnt Smoke (a core-lit fireball would not burn), or Ink."""
-    if d.use_ink:
-        return True
-    if d.fire_model == "COMBUSTION":
-        return d.flame_spread > 0 or d.flame_smoke_density > 0
-    if d.fire_model != "DIFFUSION":
-        return False
-    nodes = d.material.node_tree.nodes if d.material and d.material.node_tree else ()
-    return (d.diffusion_look == "CANDLE" and d.material is None) or any(
-        n.type == "ATTRIBUTE" and n.attribute_name == "soot" for n in nodes)
-
-
 def capture(context, name, description=""):
     """Preset dict from the active domain and the first Flow object (for authoring the pack)."""
     ob = ops.domain_of(context)
     d = ob.openbillow.domain
-    fmt = 6 if _needs_format_6(d) else 5 if _needs_format_5(d) else 4 if d.fire_model == "DIFFUSION" else 3 if d.fire_model == "FLAME_FRONT" else 2 if d.fire_model == "COMBUSTION" else 1
-    preset = {"format": fmt, "name": name, "description": description,
+    preset = {"format": FORMAT, "name": name, "description": description,
               "domain": _capture(d)}
-    flows = ops.scene_objects(context.scene, "FLOW")
+    flows = ops.domain_objects(context.scene, ob, "FLOW")
     if flows:
         preset["flow"] = _capture(flows[0].openbillow.flow)
+    wet = [o for o in ops.domain_objects(context.scene, ob, "OBSTACLE") if o.openbillow.obstacle.use_wet_surface]
+    if wet:  # CODE-ADD-035: the film settings only, never the obstacle's shape settings
+        e = wet[0].openbillow.obstacle
+        preset["wet_surface"] = {k: (list(getattr(e, k)) if k == "wet_colour" else getattr(e, k)) for k in WET_KEYS}
     if ob.openbillow.domain.material:
         preset["material"] = ob.openbillow.domain.material.name
     return preset
+
+
+WET_KEYS = ("wet_colour", "wet_opacity", "wet_thickness", "wet_drain_time")
 
 
 def _material(name):
@@ -244,8 +229,20 @@ def apply(context, preset):
     if "flow" in preset:
         flow = dict(preset["flow"])
         flow.setdefault("ignite_core", 0.0)  # CODE-ADD-043: a core-lit preset must not stick to the next one
-        for fo in ops.scene_objects(context.scene, "FLOW"):
+        for fo in ops.domain_objects(context.scene, ob, "FLOW"):
             skipped += _assign(fo.openbillow.flow, flow)
+            n += 1
+    wet = preset.get("wet_surface")
+    if isinstance(wet, dict):  # CODE-ADD-035: every obstacle gets the film (a glass, ice in it)
+        for oo in ops.domain_objects(context.scene, ob, "OBSTACLE"):
+            e = oo.openbillow.obstacle
+            for k in WET_KEYS:
+                if k in wet:
+                    try:
+                        setattr(e, k, wet[k])
+                    except (TypeError, ValueError):
+                        skipped += 1
+            e.use_wet_surface = True
             n += 1
     msg = f"Applied '{preset.get('name', '?')}' to {n} object{'s' * (n > 1)}"
     if preset.get("material"):

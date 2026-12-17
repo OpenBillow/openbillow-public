@@ -124,9 +124,20 @@ class LiquidSettings(GuideSettings):
     use_fractions: bool = False
     fractions_threshold: float = 0.05
     fractions_distance: float = 0.5
+    # CODE-LIQ-039: cut cells next to liquid count as liquid, and walls move at their own speed. Off
+    # (Blender): they are air, so a glass of water drains into its own walls.
+    fractions_fix: bool = True
     # Improvement (on by default; off = Blender): give velOld the same outer-layer copy as vel
     # before the FLIP update, so floor particles stop gaining speed (NOTES, FLIP quirk).
     flip_wall_fix: bool = True
+    # CODE-LIQ-038: the faces of a moving obstacle carry its full speed. Off (Blender): half of it,
+    # so a wall moving into the liquid swallows half of what it should push (a lifted box of
+    # water lost a quarter of it).
+    obstacle_full_speed: bool = True
+    # CODE-LIQ-038: regions with fewer particles than liquid needs (spray that landed) contract to full
+    # density, and only regions of the right density get new particles. Off (Blender): they are filled
+    # up where they are, which makes liquid from nothing (a 182 l pour ended at 565 l).
+    settle_spray: bool = True
     # CODE-LIQ-023: viscosity (and diffusion) before gravity and force fields. Blender adds
     # gravity first; the no-slip viscous step then holds the wall layer back from -g dt, and
     # the pressure solve leaves that shear as a flow up the walls (honey at rest climbs).
@@ -209,6 +220,16 @@ class LiquidSettings(GuideSettings):
     # liquids lose to surface tension; the surface rises about one mesh cell at 30 passes.
     # 0 = off (older bakes and presets keep their look).
     mesh_smoothen_final: int = 0
+    # Small-island removal (CODE-LIQ-036, not in Blender): once per frame, liquid pieces (6-connected
+    # cells with phi < 0) smaller than this many simulation cells are deleted, particles and all, so a
+    # satellite drop that pinches off a pour does not fall and land as a lone blob. 0 = off.
+    min_island_cells: int = 0
+    # Enclosed air fill (CODE-LIQ-035, not in Blender): air pockets in the mesh level set that are
+    # closed in by liquid (and obstacles), no larger than this many simulation cells and reaching at
+    # least 1.5 cells from every obstacle become liquid in the meshed surface, so a gap between
+    # particles at a pour's impact does not show as a bubble for a frame or two. The simulation
+    # keeps its phi; volume_correction_mesh measures the filled surface. 0 = off.
+    max_air_void_cells: int = 0
     # Secondary particles (Blender's liquid_step_particles, once per frame). Mantaflow simulates
     # all three types when any is on; the use_* flags only choose what is written.
     use_spray_particles: bool = False
@@ -271,6 +292,7 @@ class LiquidSettings(GuideSettings):
                 "guiding": self.use_guide, "snd_multiple": self.sndparticle_sampling == "MULTIPLE",
                 "aniso_mesh": self.mesh_generator == "ANISOTROPIC",
                 "wall_contact": self.mesh_wall_contact and self.mesh_generator in WALL_CONTACT_GENERATORS,
+                "air_voids": self.max_air_void_cells > 0,
                 "initial_velocity": any(f.use_initial_velocity and f.behavior != "OUTFLOW" for f in self.flows),
                 "flow_levelsets": self._flow_levelsets(), "colour": self.use_colour,
                 "wall_pad": tuple(lo + hi for lo, hi in self.wall_pad())}
@@ -299,6 +321,12 @@ class LiquidFrameStats(FrameStats):
 
 class LiquidSolver(_FrameStepper):
     NARROW_BAND = 3              # liquid_script.h narrowBandWidth
+    # settle_spray (CODE-LIQ-038), tuned on still, tilting, dam break and pour scenes at 64-128:
+    SETTLE_RATE = 1.0            # share of the missing liquid closed per frame
+    SETTLE_START = 0.9           # contract below this particle density
+    SETTLE_DEEP = 0.5            # cells this close to the bottom of the particle band count as full
+    SEED_DENSITY = (0.85, 1.0)   # top up to particle_min only between these densities;
+    SEED_CROWDED = 3             # above them only to this many
     WALL_GHOST_CELLS = 2.0       # mesh_wall_contact: mirror particles this close to a wall
     ANISO_EXTRA_SMOOTHING = 2    # user A/B 2026-11-03: 1 pass breaks the splash crown into flakes
     ANISO_MIN_HALF = 1.6         # CODE-LIQ-016: shortest half-axis of a sheet-like ellipsoid, mesh cells
@@ -373,8 +401,11 @@ class LiquidSolver(_FrameStepper):
         self.dt = self.frame_length
         self.time_per_frame = 0.0
         self.lock_dt = False
+        self.dens = self.settle_div = self.phi_adv = None
         self.volume_target = 0.0  # cells; initial liquid + inflow - outflow so far
         self.volume_bias = 0.0    # cells; phi volume - meshed volume at the last frame end
+        self.islands_removed = (0, 0)  # (cells, components) at the last frame end (CODE-LIQ-036)
+        self.voids_filled = (0, 0)  # (mesh voxels, components) in the last surface (CODE-LIQ-035)
         self._surface_frame = None  # _surface_key() phi_mesh was built for
         self.guiding = None
         if s.use_guide:
@@ -601,7 +632,7 @@ class LiquidSolver(_FrameStepper):
 
     def _wall_bcs(self) -> None:
         if self.fractions is not None:  # Blender passes no obvel with fractions
-            self.b.set_wall_bcs(self.flags, self.vel, None, self.fractions, self.phi_obs)
+            self.b.set_wall_bcs(self.flags, self.vel, self.obvel if self.s.fractions_fix else None, self.fractions, self.phi_obs)
         else:
             self.b.set_wall_bcs(self.flags, self.vel, self.obvel)
         if self.invel is not None and self.s.inflow_feed:
@@ -673,7 +704,7 @@ class LiquidSolver(_FrameStepper):
         s = self.s
         return (self.frame, s.mesh_generator, s.mesh_scale, s.mesh_particle_radius, s.mesh_smoothen_pos,
                 s.mesh_smoothen_neg, s.mesh_concave_lower, s.mesh_concave_upper, s.mesh_wall_contact,
-                s.mesh_smoothen_final)
+                s.mesh_smoothen_final, s.max_air_void_cells)
 
     def _surface_grid(self):
         """The level set to mesh (cells of the mesh grid, `mesh_scale` times finer): Blender's
@@ -720,6 +751,10 @@ class LiquidSolver(_FrameStepper):
         b.extrapolate_ls_simple(phi, distance=3)
         if wall:
             b.clip_to_obstacle(phi, self.phi_obs, 0.5 / sc)
+        if s.max_air_void_cells > 0:  # CODE-LIQ-035, after the wall clip
+            self.voids_filled = b.fill_enclosed_air(phi, self.phi_obs, self.mesh_wall_layers,
+                                                    (1 + self.boundary_width) * sc,
+                                                    s.max_air_void_cells * sc ** 3, pp)
         b.set_bound_neumann(phi, 0)
         self._surface_frame = self._surface_key()
         return phi
@@ -727,20 +762,27 @@ class LiquidSolver(_FrameStepper):
     # ---- time stepping (as SmokeSolver) ------------------------------------
 
 
+    def _volume(self, phi, scale=1) -> float:
+        """Liquid in phi, in cells; with fractions_fix the cut cells count for their open part."""
+        return self.b.levelset_volume(phi, self.flags, 1 + self.boundary_width, scale,
+                                      phi_obs=self.phi_obs if self.fractions is not None and self.s.fractions_fix
+                                      else None)
+
     def _before_frame(self) -> None:
         self._visc_stats = []
 
     def _after_frame(self, t0, dts, iters, pd_iters) -> LiquidFrameStats:
         # With the particles: NaN velocities delete them, leaving a finite but empty phi.
         self._check_finite(self.phi, self.b.particle_sum(self.parts))
+        if self.s.min_island_cells > 0:  # CODE-LIQ-036: before the output and the secondary particles
+            self.islands_removed = self.b.remove_small_islands(self.phi, self.flags, self.parts,
+                                                               self.s.min_island_cells)
         self.frame += 1
         if self.snd is not None:
             self._step_secondary()
         if self.s.volume_correction and self.s.volume_correction_mesh:
-            w = 1 + self.boundary_width
-            self.volume_bias = (self.b.levelset_volume(self.phi, self.flags, w)
-                                - self.b.levelset_volume(self._surface_grid(), self.flags, w,
-                                                         self.mesh_scale))
+            self.volume_bias = (self._volume(self.phi)
+                                - self._volume(self._surface_grid(), self.mesh_scale))
         self.b.synchronize()
         return LiquidFrameStats(self.frame, len(dts), dts, iters, time.perf_counter() - t0,
                                 guide_iters=pd_iters, particles=self.b.particle_count(self.parts),
@@ -860,7 +902,8 @@ class LiquidSolver(_FrameStepper):
         if self.s.robust_collisions:
             b.thin_obstacles([m for _, m in self._moving], self.phi_obs_in,
                              self.obvel_c, self.num_obs)
-        b.obstacle_velocity(self.phi_obs_in, self.obvel_c, self.num_obs, self.obvel)
+        b.obstacle_velocity(self.phi_obs_in, self.obvel_c, self.num_obs, self.obvel,
+                            full_speed=self.s.obstacle_full_speed)
         if self.phi_obs_static is not None:
             b.join(self.phi_obs_in, self.phi_obs_static)
         self._obstacle_levelsets()
@@ -897,10 +940,10 @@ class LiquidSolver(_FrameStepper):
         first = vc and self.frame < self.frame_start
         inflow = vc and bool(self._inflows or self.phi_s_in is not None)
         if first:
-            self.volume_target -= b.levelset_volume(phi, flags, 1 + self.boundary_width)
+            self.volume_target -= self._volume(phi)
         b.join(phi, self.phi_in)
         if first:
-            self.volume_target += b.levelset_volume(phi, flags, 1 + self.boundary_width)
+            self.volume_target += self._volume(phi)
         fr = self.fractions
         if fr is not None and (self._moving or self._fractions_stale):
             b.update_fractions(flags, self.phi_obs, fr, boundary_width=1,
@@ -915,6 +958,8 @@ class LiquidSolver(_FrameStepper):
                                          s.particle_randomness, vel_source=self.invel,
                                          colour_source=self.col_in)
         b.update_flags_from_levelset(flags, phi)
+        if fr is not None and s.fractions_fix:
+            b.fill_cut_cells(flags, fr, self.phi_obs)
         if self.invel is not None and s.initial_velocity_grid:
             b.set_initial_velocity(flags, vel, self.invel)
         if inflow:
@@ -946,6 +991,10 @@ class LiquidSolver(_FrameStepper):
             b.copy(self.phi_tmp, phi)
             b.copy(self.vel_tmp, vel)
         b.advect(flags, vel, phi, dt, order=1)
+        if s.settle_spray:
+            if self.dens is None:
+                self.dens, self.settle_div, self.phi_adv = (b.scalar_grid(self.shape) for _ in range(3))
+            b.copy(self.phi_adv, phi)
         b.advect_velocity(flags, vel, dt, order=2)
 
         for _ in range(s.particle_relax):
@@ -960,16 +1009,28 @@ class LiquidSolver(_FrameStepper):
         b.set_bound_neumann(phi, 0)
         sinks = vc and (not self.domain_closed or self.using_outflow)
         if sinks:
-            self.volume_target -= b.levelset_volume(phi, flags, 1 + self.boundary_width)
+            self.volume_target -= self._volume(phi)
         if not self.domain_closed or self.using_outflow:
             b.reset_outflow_particles(flags, phi, parts)
         b.update_flags_from_levelset(flags, phi)
+        if fr is not None and s.fractions_fix:
+            b.fill_cut_cells(flags, fr, self.phi_obs)
+        dens, missing = None, 0.0
+        if s.settle_spray:
+            dens = self.dens
+            # what adjust_number keeps: the sampled number, at most the minimum it tops up to
+            full = max(min(s.particle_number ** 3, s.particle_min), 1)
+            missing = b.particle_density(index, flags, phi, self.phi_obs, self.phi_adv, self.phi_in, dens, self.settle_div,
+                                         self._particle_band, full, self.SETTLE_RATE / self.frame_length,
+                                         self.SETTLE_START, deep=self.SETTLE_DEEP,
+                                         near_source=self.s.cfl + 0.5)
         div = 0.0
         if vc:
-            raw = b.levelset_volume(phi, flags, 1 + self.boundary_width)
+            raw = self._volume(phi)
             if sinks:
                 self.volume_target += raw
-            vol = raw - self.volume_bias  # the meshed volume (CODE-LIQ-026)
+            # the meshed volume (CODE-LIQ-026), without the loose spray that settles by itself
+            vol = raw - self.volume_bias - missing
             if self.volume_target > 1.0:
                 # Uniform divergence c in FLUID cells changes the volume by c*dt per unit
                 # volume; remove `rate` of the relative error per frame, at most 20%.
@@ -1031,6 +1092,7 @@ class LiquidSolver(_FrameStepper):
                                   fractions=fr, obvel=self.obvel if fr is not None else None,
                                   phi=phi if s.quality == "HIGH" else None,
                                   surface_tension=self.surface_tension * dt,
+                                  divergence_grid=self.settle_div if dens is not None else None,
                                   parallel_coarsening=True).iterations  # every substep rebuilds (CODE-LIQ-024)
         b.extrapolate_mac_simple(flags, vel, distance=self._vel_extrap, into_obs=into_obs)
         self._wall_bcs()
@@ -1051,7 +1113,8 @@ class LiquidSolver(_FrameStepper):
         b.adjust_number(parts, vel, flags, s.particle_min, s.particle_max, phi,
                         radius_factor=s.particle_radius, narrow_band=self._particle_band,
                         exclude=self.phi_obs, surface_max=2 * s.particle_max,  # CODE-LIQ-029
-                        colour_grid=cgrid)
+                        colour_grid=cgrid, density=dens, density_min=self.SEED_DENSITY[0],
+                        density_max=self.SEED_DENSITY[1], min_crowded=min(self.SEED_CROWDED, s.particle_min))
         if s.robust_collisions:  # particles just seeded inside solids
             self._collide(None)
         if s.use_apic:

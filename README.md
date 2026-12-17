@@ -6,7 +6,7 @@ GPU smoke, fire and liquid simulation for Blender. It follows Blender's Mantaflo
 runs on NVIDIA GPUs through [Warp](https://github.com/NVIDIA/warp), and writes
 OpenVDB sequences that Blender loads as Volume objects.
 
-**Status: v0.7.0 Early Access, smoke, fire, noise/upres and liquid (FLIP/APIC) with spray, foam and bubbles.**
+**Status: v0.8.0 Early Access, smoke, fire, noise/upres and liquid (FLIP/APIC) with spray, foam and bubbles.**
 The solver matches Mantaflow's reference scenes to within a few percent, and the Blender add-on
 (panels, bake, resume, cancel, presets, support, updates) works. Changes are in [CHANGELOG.md](CHANGELOG.md).
 
@@ -34,10 +34,16 @@ One small zip (about 300 KB) works on Windows and Linux. macOS is out: Warp need
 Then:
 1. Enable the add-on and open the Physics tab of a mesh object.
 2. First use only: click **Install GPU Engine** in the OpenBillow panel. It downloads
-   NVIDIA Warp (about 105 MB) from PyPI into the add-on's folder, and only when you click.
-   Needs internet and Blender's Online Access (Preferences > System > Network). On a machine without internet, run
-   `<blender python> -m pip install --target <extension folder>/deps --no-deps warp-lang==1.18.0`
-   elsewhere and copy the folder over.
+   NVIDIA Warp (about 105 MB) from PyPI into the add-on's user folder, and only when you click.
+   Needs internet and Blender's Online Access (Preferences > System > Network).
+
+   On a machine without internet, run `<blender python> -m pip install --target deps --no-deps warp-lang==1.18.0`
+   on a computer with internet and the same operating system. Copy what is inside the new `deps` folder into
+   the engine folder of the offline machine, then restart Blender. The OpenBillow panel shows that folder
+   while Online Access is off. After **Install from Disk…** in Blender 5.2 it is:
+
+   - Linux: `~/.config/blender/5.2/extensions/.user/user_default/openbillow/deps`
+   - Windows: `%APPDATA%\Blender Foundation\Blender\5.2\extensions\.user\user_default\openbillow\deps`
 
 
 An NVIDIA GPU with a recent driver is required (CUDA only). The Windows

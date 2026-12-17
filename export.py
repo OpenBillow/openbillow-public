@@ -51,6 +51,7 @@ def domain_kw(scene, ds) -> dict:
                 time_scale=ds.time_scale, cfl=ds.cfl_condition,
                 timesteps_min=ds.timesteps_min, timesteps_max=ds.timesteps_max,
                 gravity=g, alpha=ds.alpha, beta=ds.beta, real_units=ds.real_units, vorticity=ds.vorticity,
+                grain_fix=ds.smooth_curls,
                 turbulence=ds.turbulence, turbulence_size=ds.turbulence_size,
                 turbulence_speed=ds.turbulence_speed, turbulence_octaves=ds.turbulence_octaves,
                 turbulence_edge=ds.turbulence_edge,
@@ -191,7 +192,8 @@ def liquid_domain_kw(scene, ds) -> dict:
             **_multiple_rates(ds),
             **{k: getattr(ds, k) for k in ("mesh_generator", "mesh_scale", "mesh_particle_radius",
                                            "mesh_smoothen_pos", "mesh_smoothen_neg", "mesh_smoothen_final",
-                                           "mesh_concave_upper", "mesh_concave_lower", "mesh_wall_contact")},
+                                           "mesh_concave_upper", "mesh_concave_lower", "mesh_wall_contact",
+                                           "min_island_cells", "max_air_void_cells")},
             # ST-FLIP (plan/solver.md): our narrow band, and its own CFL in place of the domain's
             **({"st_flip": True, "st_narrow_band": True, "cfl": ds.st_cfl} if ds.use_st_flip else {})}
 

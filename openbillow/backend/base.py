@@ -317,14 +317,17 @@ class Backend(ABC):
 
     @abstractmethod
     def obstacle_velocity(self, phi_obs: ScalarGrid, obvel_c: VectorGrid,
-                          num_obs: ScalarGrid, obvel: MACGrid) -> None:
+                          num_obs: ScalarGrid, obvel: MACGrid, full_speed: bool = False) -> None:
         """Turn the summed cell velocities from `rasterize_mesh_obstacle`
         into the MAC obstacle velocity for `set_wall_bcs`, as Blender's smoke
         step: obvel_c /= num_obs (fluid_pre_step), then Mantaflow
         `extrapolateVec3Simple(obvel_c, phi_obs, 6, inside=True)`, again with
         (3, inside=False), and `resampleVec3ToMac(obvel_c, obvel)`. phi_obs is
         the moving obstacles' levelset (Blender's phiObsIn before the static
-        join). obvel_c is changed in place; obvel's outer layer is left as is."""
+        join). obvel_c is changed in place; obvel's outer layer is left as is.
+        Mantaflow leaves the first layer outside the obstacle at 0, so the faces
+        of its surface get half its speed; full_speed gives them all of it
+        (CODE-LIQ-038)."""
 
     @abstractmethod
     def extrapolate_vec3_simple(self, vel: VectorGrid, phi: ScalarGrid, distance: int = 4,
@@ -416,8 +419,9 @@ class Backend(ABC):
     @abstractmethod
     def vorticity_confinement(self, flags: FlagGrid, vel: MACGrid, strength: float,
                               strength_cell: ScalarGrid | None = None,
-                              cell_scale: float = 1.0) -> None:
+                              cell_scale: float = 1.0, smooth: int = 0) -> None:
         """Mantaflow `vorticityConfinement`; `strength` already scaled by dt.
+        `smooth`: 1-2-1 blurs of the curl first, so cell noise is not amplified (CODE-GAS-059).
         With `strength_cell`, the per-cell strength is strength + cell_scale * strength_cell
         (fire: strength_cell = fuel, cell_scale = flame_vorticity * dt / frame_length)."""
 
@@ -956,11 +960,12 @@ class Backend(ABC):
 
     @abstractmethod
     def levelset_volume(self, phi: ScalarGrid, flags: FlagGrid, border: int = 1,
-                        scale: int = 1) -> float:
+                        scale: int = 1, phi_obs: ScalarGrid | None = None) -> float:
         """Liquid volume in cells: sum of clip(0.5 - phi, 0, 1) over the interior, without
         the `border` outer layers (2 for fractions' thicker walls) and OBSTACLE cells (not in Mantaflow; used by the volume correction).
         `scale` > 1: phi is a mesh grid `scale` times finer than flags with values in
-        simulation cells (LiquidSolver.surface); the result is still in simulation cells."""
+        simulation cells (LiquidSolver.surface); the result is still in simulation cells.
+        `phi_obs`: cells cut by an obstacle count for their open part (fractions)."""
 
     @abstractmethod
     def source_outflux(self, flags: FlagGrid, phi_in: ScalarGrid, vel: MACGrid, invel=None) -> float:

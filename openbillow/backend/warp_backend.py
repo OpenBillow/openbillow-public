@@ -676,6 +676,25 @@ def _resample_to_mac_kernel(src: wp.array3d(dtype=wp.vec3), mac: wp.array3d(dtyp
 
 
 @wp.kernel
+def _wall_face_velocity_kernel(src: wp.array3d(dtype=wp.vec3), phi: wp.array3d(dtype=wp.float32),
+                               mac: wp.array3d(dtype=wp.vec3)):
+    """CODE-LIQ-038: a face between an obstacle cell and an open one moves with the obstacle cell."""
+    i, j, k = wp.tid()
+    if not _inner(i, j, k, src.shape[0], src.shape[1], src.shape[2]):
+        return
+    v = mac[i, j, k]
+    c = src[i, j, k]
+    inside = phi[i, j, k] < 0.0
+    if inside != (phi[i - 1, j, k] < 0.0):
+        v[0] = wp.where(inside, c[0], src[i - 1, j, k][0])
+    if inside != (phi[i, j - 1, k] < 0.0):
+        v[1] = wp.where(inside, c[1], src[i, j - 1, k][1])
+    if inside != (phi[i, j, k - 1] < 0.0):
+        v[2] = wp.where(inside, c[2], src[i, j, k - 1][2])
+    mac[i, j, k] = v
+
+
+@wp.kernel
 def _set_inflow_flags_kernel(flags: wp.array3d(dtype=wp.int32), phi: wp.array3d(dtype=wp.float32)):
     i, j, k = wp.tid()
     f = flags[i, j, k]
@@ -991,6 +1010,18 @@ def _curl_kernel(vel: wp.array3d(dtype=wp.vec3), curl: wp.array3d(dtype=wp.vec3)
     curl[i, j, k] = wp.vec3(0.5 * ((yp[2] - ym[2]) - (zp[1] - zm[1])),
                             0.5 * ((zp[0] - zm[0]) - (xp[2] - xm[2])),
                             0.5 * ((xp[1] - xm[1]) - (yp[0] - ym[0])))
+
+
+@wp.kernel
+def _blur_vec_kernel(src: wp.array3d(dtype=wp.vec3), dst: wp.array3d(dtype=wp.vec3), c: int):
+    """1-2-1 blur along axis c; the outer layer is copied."""
+    i, j, k = wp.tid()
+    if _border(i, j, k, src.shape[0], src.shape[1], src.shape[2]):
+        dst[i, j, k] = src[i, j, k]
+        return
+    p = wp.vec3i(i, j, k)
+    e = _unit(c)
+    dst[i, j, k] = 0.25 * (_at(src, p - e) + _at(src, p + e)) + 0.5 * src[i, j, k]
 
 
 @wp.kernel
@@ -1934,12 +1965,15 @@ class WarpBackend(GuidingMixin, FlameMixin, MixFracMixin, FractionsMixin, Second
             wp.launch(_extrapolate_vec_kernel, dim=sh, inputs=[vel, tmp, layer], device=d)
         wp.launch(_set_remaining_vec_kernel, dim=sh, inputs=[vel, tmp], device=d)
 
-    def obstacle_velocity(self, phi_obs, obvel_c, num_obs, obvel):
+    def obstacle_velocity(self, phi_obs, obvel_c, num_obs, obvel, full_speed=False):
         sh = obvel_c.shape
         wp.launch(_safe_divide_vec_kernel, dim=sh, inputs=[obvel_c, num_obs], device=self.device)
         self.extrapolate_vec3_simple(obvel_c, phi_obs, 6, inside=True)
         self.extrapolate_vec3_simple(obvel_c, phi_obs, 3)
         wp.launch(_resample_to_mac_kernel, dim=sh, inputs=[obvel_c, obvel], device=self.device)
+        if full_speed:
+            wp.launch(_wall_face_velocity_kernel, dim=sh, inputs=[obvel_c, phi_obs, obvel],
+                      device=self.device)
 
     def set_inflow_flags(self, flags, phi_in):
         wp.launch(_set_inflow_flags_kernel, dim=flags.shape, inputs=[flags, phi_in],
@@ -2022,12 +2056,15 @@ class WarpBackend(GuidingMixin, FlameMixin, MixFracMixin, FractionsMixin, Second
         wp.launch(_reset_outflow_kernel, dim=flags.shape, inputs=[flags, grid],
                   device=self.device)
 
-    def vorticity_confinement(self, flags, vel, strength, strength_cell=None, cell_scale=1.0):
+    def vorticity_confinement(self, flags, vel, strength, strength_cell=None, cell_scale=1.0, smooth=0):
         if min(vel.shape) < 3:
             raise ValueError(f"vorticity_confinement: needs a 3D grid at least 3 cells wide, got {vel.shape}")
         curl, force = self._scratch(vel)
         dev = self.device
         wp.launch(_curl_kernel, dim=vel.shape, inputs=[vel, curl], device=dev)
+        for c in (0, 1, 2) * int(smooth):  # CODE-GAS-059: swirls of a few cells, not the cell noise
+            wp.launch(_blur_vec_kernel, dim=vel.shape, inputs=[curl, force, c], device=dev)
+            curl, force = force, curl
         cell = strength_cell if strength_cell is not None else self._dummy_f
         wp.launch(_conf_force_kernel, dim=vel.shape,
                   inputs=[curl, float(strength), cell, int(strength_cell is not None),
@@ -2123,7 +2160,7 @@ class WarpBackend(GuidingMixin, FlameMixin, MixFracMixin, FractionsMixin, Second
 
     def set_wall_bcs(self, flags, vel, obvel=None, fractions=None, phi_obs=None):
         if fractions is not None and phi_obs is not None:
-            self._set_wall_bcs_frac(flags, vel, phi_obs)
+            self._set_wall_bcs_frac(flags, vel, phi_obs, obvel)
             return
         wp.launch(_wall_bcs_kernel, dim=flags.shape,
                   inputs=[flags, vel, self._dummy_vec if obvel is None else obvel, int(obvel is not None)],

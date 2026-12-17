@@ -459,6 +459,10 @@ class Bake:
             log(f"frame {st.frame}: {st.substeps} substeps, pressure iters "
                 f"{st.pressure_iters}, " + (f"guiding PD iters {st.guide_iters}, " if st.guide_iters else "")
                 + (f"{st.particles} particles, " if liquid else "")
+                + (f"islands removed {sol.islands_removed[1]} ({sol.islands_removed[0]} cells), "
+                   if liquid and getattr(settings, "min_island_cells", 0) and sol.islands_removed[1] else "")
+                + (f"air voids filled {sol.voids_filled[1]} ({sol.voids_filled[0]} mesh voxels), "
+                   if liquid and getattr(settings, "max_air_void_cells", 0) and sol.voids_filled[1] else "")
                 + (f"viscosity iters {st.viscosity_iters} (residual {st.viscosity_residual:.2e}), "
                    if liquid and st.viscosity_iters else "")
                 + f"{st.seconds:.2f} s, output {t_out:.2f} s"

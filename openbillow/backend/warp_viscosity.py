@@ -117,6 +117,22 @@ def _volumes_kernel(phi: wp.array3d(dtype=wp.float32), vol: wp.array4d(dtype=wp.
     FOR_INT_IJK order (k outer). Cell axes use fine offsets 1-2, face axes 0-1
     (and stay 0 at index 0)."""
     i, j, k = wp.tid()
+    # Air: every phi sample below lies between cells i-1 .. i+1 (5^3 kept for rounding),
+    # so all positive means every fraction is 0. Same result, most cells skip the 216
+    # samples (CODE-LIQ-034).
+    air = True
+    for di in range(-2, 3):
+        for dj in range(-2, 3):
+            for dk in range(-2, 3):
+                qi = wp.clamp(i + di, 0, phi.shape[0] - 1)
+                qj = wp.clamp(j + dj, 0, phi.shape[1] - 1)
+                qk = wp.clamp(k + dk, 0, phi.shape[2] - 1)
+                if phi[qi, qj, qk] <= 0.0:
+                    air = False
+    if air:
+        for a in range(7):
+            vol[a, i, j, k] = 0.0
+        return
     c = float(0.0)
     u = float(0.0)
     v = float(0.0)
@@ -235,6 +251,15 @@ def _apply_row(flags: wp.array3d(dtype=wp.int32), vol: wp.array4d(dtype=wp.float
 
 
 @wp.func
+def _diag_row(vol: wp.array4d(dtype=wp.float32), a: int, p: wp.vec3i, c2: float, ce: float):
+    # the a0 of _apply_row: face volume plus the six stress weights
+    return (vol[a + 1, p[0], p[1], p[2]]
+            + _fplus(vol, a, 0, p, c2, ce) + _fminus(vol, a, 0, p, c2, ce)
+            + _fplus(vol, a, 1, p, c2, ce) + _fminus(vol, a, 1, p, c2, ce)
+            + _fplus(vol, a, 2, p, c2, ce) + _fminus(vol, a, 2, p, c2, ce))
+
+
+@wp.func
 def _rhs_own(flags: wp.array3d(dtype=wp.int32), vel: wp.array3d(dtype=wp.vec3), a: int, q: wp.vec3i,
              f: float, rhs: float):
     if _solved(flags, a, q):
@@ -313,7 +338,8 @@ def _rhs_kernel(flags: wp.array3d(dtype=wp.int32), vol: wp.array4d(dtype=wp.floa
         p = unravel(t, ny, nz)
         for a in range(3):
             if _row(flags, a, p):
-                rv[a] = _rhs_row(flags, vol, vel, a, p, c2, ce)
+                if _diag_row(vol, a, p, c2, ce) > 0.0:  # else every weight is 0: a zero row and rhs
+                    rv[a] = _rhs_row(flags, vol, vel, a, p, c2, ce)
         x[p[0], p[1], p[2]] = wp.vec3(0.0)
         r[p[0], p[1], p[2]] = rv
         s[p[0], p[1], p[2]] = rv

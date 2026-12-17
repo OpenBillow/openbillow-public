@@ -308,6 +308,15 @@ class OpenBillowDomain(PropertyGroup):
                                      description="How many times to smooth the finished surface. Removes the small ripples "
                                                  "and pits that real liquids lose to surface tension; the surface rises slightly "
                                                  "(about one mesh cell at 30). 0 is off. Not in Blender.")
+    min_island_cells: IntProperty(name="Remove Small Islands", default=0, min=0, max=100000,
+                                  description="Deletes loose pieces of liquid smaller than this many simulation cells, "
+                                              "once per frame, so a stray drop that breaks off a pour does not fall and "
+                                              "land as a lone blob. 0 is off. Not in Blender.")
+    max_air_void_cells: IntProperty(name="Fill Air Pockets", default=0, min=0, max=1000000,
+                                    description="Fills air pockets closed in by liquid, up to this many simulation "
+                                                "cells, in the mesh only, so gaps between particles where a pour lands "
+                                                "do not show as bubbles that pop up for a frame or two. 0 is off. "
+                                                "Not in Blender.")
     mesh_concave_upper: FloatProperty(name="Concavity Upper", default=3.5, min=0.0, max=10.0,
                                       description="How strongly sharp inward corners in the surface are rounded off (upper limit).")
     mesh_concave_lower: FloatProperty(name="Concavity Lower", default=0.4, min=0.0, max=10.0,
@@ -336,6 +345,13 @@ class OpenBillowDomain(PropertyGroup):
     gravity: FloatVectorProperty(name="Gravity", default=(0.0, 0.0, -9.81), subtype="ACCELERATION",
                                  description="Gravity used for this fluid when the scene's own gravity is turned off.")
     effector_weights: PointerProperty(type=OpenBillowWeights)
+    # CODE-ADD-050: several domains in one scene, each with its own sources
+    flow_collection: PointerProperty(name="Flow", type=bpy.types.Collection,
+                                     description="Only Flow objects in this collection feed this domain. Use it when a "
+                                                 "scene has more than one domain. Empty uses every Flow object in the scene.")
+    obstacle_collection: PointerProperty(name="Obstacle", type=bpy.types.Collection,
+                                         description="Only Obstacle and Guide objects in this collection affect this domain. "
+                                                     "Empty uses every Obstacle and Guide object in the scene.")
     real_units: BoolProperty(name="Real-World Units", default=False,
                              description="Keep the look when the domain is resized: buoyancy becomes a multiple of gravity "
                                          "and liquid thickness a kinematic viscosity in m\u00b2/s, both independent of the "
@@ -349,7 +365,10 @@ class OpenBillowDomain(PropertyGroup):
                         description="How strongly hot smoke rises. Higher makes it climb faster. With Real-World Units: "
                                     "multiples of gravity per unit of heat, the same at any domain size")
     vorticity: FloatProperty(name="Vorticity", default=0.0, min=0.0, soft_max=2.0,
-                             description="Adds swirling to the smoke. Higher gives more curls.")
+                             description="Adds swirling to the smoke. Higher gives more curls; with Quality on Classic, high values turn fast smoke grainy.")
+    smooth_curls: BoolProperty(name="Smooth Curls", default=True,
+                               description="High Quality only: smooths the swirling from Vorticity so fast smoke does not turn grainy. "
+                                           "Turn it off for smoke that should break into round, billowing puffs (as before 0.8.0)")
     turbulence: FloatProperty(name="Turbulence", default=0.0, min=0.0, soft_max=10.0,
                               description="Random swirling pushes inside the smoke that break a plume into large rolling lobes. 0 turns it off.")
     turbulence_size: FloatProperty(name="Size", default=0.4, min=0.001, soft_max=5.0, subtype="DISTANCE", unit="LENGTH",
@@ -616,11 +635,36 @@ class OpenBillowFlow(PropertyGroup):
                                             "paraffin candle burns (Sunderland 2011). Untick to use the domain's value.")
 
 
+def _wet_update(self, context):
+    """Rebuild the wet-surface films when a setting changes (the simulation cache needs a re-bake)."""
+    try:
+        from . import wet_surface
+        wet_surface.sync_scene(context.scene)
+    except Exception as e:  # never break the property edit
+        print("OpenBillow: wet surface update failed:", e)
+
+
 class OpenBillowObstacle(PropertyGroup):
     surface_distance: FloatProperty(name="Thickness", default=0.0, min=0.0, max=10.0,
                                     description="Makes the obstacle thicker by this many cells. 0 is its exact shape.")
     use_plane_init: BoolProperty(name="Is Planar", default=False,
                                  description="Tick for a flat object such as a plane, which has no inside, so it is treated as a surface only.")
+    # Wet surface (CODE-ADD-035, render only, addon/wet_surface.py)
+    use_wet_surface: BoolProperty(name="Wet Surface", default=False, update=lambda s, c: _wet_update(s, c),
+                                  description="Leaves a thin film of liquid on this obstacle where the liquid has been, "
+                                              "which drains away over the Drain Time (the coating on a swirled wine glass). "
+                                              "Render only: the film is far thinner than a simulation cell. Not in Blender.")
+    wet_colour: FloatVectorProperty(name="Film Colour", subtype="COLOR", size=3, default=(0.8, 0.12, 0.25), min=0.0, max=1.0,
+                                    update=lambda s, c: _wet_update(s, c),
+                                    description="Colour the film tints what is seen through it.")
+    wet_opacity: FloatProperty(name="Film Strength", default=0.55, min=0.0, max=1.0, update=lambda s, c: _wet_update(s, c),
+                               description="How strongly the film tints. 0 shows nothing.")
+    wet_thickness: FloatProperty(name="Film Offset", default=0.00025, min=0.0, max=0.01, subtype="DISTANCE", unit="LENGTH",
+                                 update=lambda s, c: _wet_update(s, c),
+                                 description="How far the film sits off the obstacle's surface, on the liquid side.")
+    wet_drain_time: FloatProperty(name="Drain Time", default=4.0, min=0.0, max=600.0, subtype="TIME_ABSOLUTE",
+                                  update=lambda s, c: _wet_update(s, c),
+                                  description="Seconds for the film to fade to about a third after the liquid leaves.")
 
 
 class OpenBillowGuide(PropertyGroup):

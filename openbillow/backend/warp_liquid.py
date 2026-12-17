@@ -443,7 +443,8 @@ def _fixed(v: float) -> wp.int64:
 
 @wp.kernel
 def _ls_volume_kernel(phi: wp.array3d(dtype=wp.float32), flags: wp.array3d(dtype=wp.int32),
-                      out: wp.array(dtype=wp.int64), w: int, sc: int):
+                      out: wp.array(dtype=wp.int64), w: int, sc: int,
+                      phi_obs: wp.array3d(dtype=wp.float32), use_obs: int):
     i, j, k = wp.tid()
     # The border layers hold a Neumann copy of phi, obstacles an extrapolated one: no liquid.
     # sc > 1: phi is the mesh grid, sc times finer than flags, its values in simulation cells.
@@ -451,6 +452,8 @@ def _ls_volume_kernel(phi: wp.array3d(dtype=wp.float32), flags: wp.array3d(dtype
             or k >= phi.shape[2] - w or (flags[i // sc, j // sc, k // sc] & OBSTACLE) != 0):
         return
     f = wp.clamp(0.5 - phi[i, j, k] * float(sc), 0.0, 1.0)
+    if use_obs != 0:  # fractions: only the part of a cut cell outside the obstacle
+        f = f * wp.clamp(0.5 + phi_obs[i // sc, j // sc, k // sc], 0.0, 1.0)
     if f > 0.0:
         wp.atomic_add(out, 0, _fixed(f / float(sc * sc * sc)))
 
@@ -964,9 +967,74 @@ def _adjust_kill_kernel(start: wp.array3d(dtype=wp.int32), sorted_idx: wp.array(
 
 
 @wp.kernel
+def _cell_count_kernel(start: wp.array3d(dtype=wp.int32), total: wp.array(dtype=wp.int32),
+                       cnt: wp.array3d(dtype=wp.int32)):
+    i, j, k = wp.tid()
+    ny = start.shape[1]
+    nz = start.shape[2]
+    lin = (i * ny + j) * nz + k + 1
+    p1 = total[0]
+    if lin < start.shape[0] * ny * nz:
+        p1 = start[lin // (ny * nz), (lin // nz) % ny, lin % nz]
+    cnt[i, j, k] = p1 - start[i, j, k]
+
+
+@wp.kernel
+def _particle_density_kernel(cnt: wp.array3d(dtype=wp.int32), flags: wp.array3d(dtype=wp.int32),
+                             phi: wp.array3d(dtype=wp.float32), phi_obs: wp.array3d(dtype=wp.float32),
+                             phi_adv: wp.array3d(dtype=wp.float32), deep: float,
+                             phi_in: wp.array3d(dtype=wp.float32), near_source: float,
+                             band: float, full: float, min_volume: float, rate: float, start_at: float,
+                             missing: wp.array(dtype=wp.int64), dens: wp.array3d(dtype=wp.float32), div: wp.array3d(dtype=wp.float32)):
+    """CODE-LIQ-038. dens: particles over `full` per cell of liquid, in the 3^3 cells around (1 where
+    there is too little liquid, or no particle band, to tell). div: the cells thinner than start_at
+    contract at `rate` times what is missing (target divergence for the pressure solve, after Losasso
+    et al. 2008, Two-way coupled SPH and particle level set fluid simulation)."""
+    i, j, k = wp.tid()
+    dens[i, j, k] = 1.0
+    div[i, j, k] = 0.0
+    if border(i, j, k, flags.shape[0], flags.shape[1], flags.shape[2]):
+        return
+    if (flags[i, j, k] & FLUID) == 0:
+        return
+    if band > 0.0 and phi[i, j, k] < -band:
+        return
+    if phi_in[i, j, k] < near_source:  # fresh from an inflow: gaps between its samples, not spray
+        return
+    n = float(0.0)
+    v = float(0.0)
+    for a in range(-1, 2):
+        for b in range(-1, 2):
+            for c in range(-1, 2):
+                x = i + a
+                y = j + b
+                z = k + c
+                ph = phi[x, y, z]
+                if (flags[x, y, z] & OBSTACLE) != 0 or (band > 0.0 and ph < 0.5 - band):
+                    continue
+                # phi = 0 is the hull of the particle spheres, about 0.6 cells outside the liquid
+                f = wp.clamp(-0.1 - ph, 0.0, 1.0) * wp.clamp(0.5 + phi_obs[x, y, z], 0.0, 1.0)
+                if f > 0.0:
+                    v += f
+                    m = float(cnt[x, y, z])
+                    if phi_adv[x, y, z] < -deep:  # came from below the particle band: full, no particles
+                        m = wp.max(m, full * f)
+                    n += m
+    if v < min_volume:
+        return
+    d = n / (full * v)
+    dens[i, j, k] = d
+    if d < 1.0:
+        wp.atomic_add(missing, 0, wp.int64((1.0 - d) * wp.clamp(0.5 - phi[i, j, k], 0.0, 1.0) * FIXED_ONE))
+    if d < start_at:
+        div[i, j, k] = -rate * (1.0 - d)
+
+
+@wp.kernel
 def _adjust_need_kernel(cnt: wp.array3d(dtype=wp.int32), flags: wp.array3d(dtype=wp.int32),
                         phi: wp.array3d(dtype=wp.float32), exclude: wp.array3d(dtype=wp.float32),
                         use_exclude: int, min_parts: int, surface_ls: float, band: float,
+                        dens: wp.array3d(dtype=wp.float32), use_dens: int, dens_min: float, dens_max: float, min_crowded: int,
                         need: wp.array3d(dtype=wp.int32)):
     # adjustNumber, seeding test. `need` is indexed [k, j, i], so its flat order is
     # Mantaflow's FOR_IJK order and a scan gives each cell's offset in the random stream.
@@ -978,6 +1046,10 @@ def _adjust_need_kernel(cnt: wp.array3d(dtype=wp.int32), flags: wp.array3d(dtype
         ok = False
     if ok and (flags[i, j, k] & FLUID) != 0 and cnt[i, j, k] < min_parts:
         m = min_parts - cnt[i, j, k]
+        if use_dens != 0 and dens[i, j, k] > dens_max:
+            m = wp.max(min_crowded - cnt[i, j, k], 0)
+        if use_dens != 0 and dens[i, j, k] < dens_min:
+            m = 0   # sparse spray that has landed: it settles (particle_density) instead of being filled up
     need[k, j, i] = m
 
 
@@ -1101,7 +1173,7 @@ def _colour_norm_kernel(acc: wp.array4d(dtype=wp.int64), col: wp.array3d(dtype=w
     # col -> mean colour where known, 0 elsewhere; w -> 1 known, 0 unknown.
     i, j, k = wp.tid()
     s = wp.float64(acc[i, j, k, 3])
-    if s > wp.float64(16.0):  # weight > ~1e-6
+    if s > wp.float64(32768.0):  # weight > 0.002; less is rounding (1 unit in 16 is 6 % of the colour)
         col[i, j, k] = wp.vec3(float(wp.float64(acc[i, j, k, 0]) / s), float(wp.float64(acc[i, j, k, 1]) / s),
                                float(wp.float64(acc[i, j, k, 2]) / s))
         w[i, j, k] = 1.0
@@ -1852,6 +1924,188 @@ def _outflow_cells_kernel(flags: wp.array3d(dtype=wp.int32), phi: wp.array3d(dty
         phi[i, j, k] = 0.5
 
 
+# ---- small-island removal (CODE-LIQ-036, not in Blender) --------------------------------------
+
+@wp.func
+def _isl_lab(lab: wp.array3d(dtype=wp.int32), i: int, j: int, k: int):
+    if i < 0 or j < 0 or k < 0 or i >= lab.shape[0] or j >= lab.shape[1] or k >= lab.shape[2]:
+        return -1
+    return lab[i, j, k]
+
+
+@wp.kernel
+def _island_init_kernel(phi: wp.array3d(dtype=wp.float32), flags: wp.array3d(dtype=wp.int32),
+                        lab: wp.array3d(dtype=wp.int32)):
+    # Liquid cells (phi < 0, not obstacle) start with their own linear index, the rest -1.
+    i, j, k = wp.tid()
+    v = int(-1)
+    if phi[i, j, k] < 0.0 and (flags[i, j, k] & OBSTACLE) == 0:
+        v = (i * lab.shape[1] + j) * lab.shape[2] + k
+    lab[i, j, k] = v
+
+
+@wp.kernel
+def _island_prop_kernel(lab: wp.array3d(dtype=wp.int32), changed: wp.array(dtype=wp.int32)):
+    # One pass of min-label propagation over the 6 neighbours plus a pointer jump (the cell a label
+    # names is in the same component and carries a label no larger). Labels only decrease, so the
+    # in-place races converge to the smallest index of each 6-connected component.
+    i, j, k = wp.tid()
+    m = lab[i, j, k]
+    if m < 0:
+        return
+    o = m
+    for d in range(6):
+        a = int(0)
+        b = int(0)
+        c = int(0)
+        if d == 0:
+            a = -1
+        elif d == 1:
+            a = 1
+        elif d == 2:
+            b = -1
+        elif d == 3:
+            b = 1
+        elif d == 4:
+            c = -1
+        else:
+            c = 1
+        n = _isl_lab(lab, i + a, j + b, k + c)
+        if n >= 0 and n < m:
+            m = n
+    nz = lab.shape[2]
+    ny = lab.shape[1]
+    r = lab[m / (ny * nz), (m / nz) % ny, m % nz]
+    if r >= 0 and r < m:
+        m = r
+    if m < o:
+        lab[i, j, k] = m
+        changed[0] = 1
+
+
+@wp.kernel
+def _island_count_kernel(lab: wp.array3d(dtype=wp.int32), cnt: wp.array(dtype=wp.int32)):
+    i, j, k = wp.tid()
+    m = lab[i, j, k]
+    if m >= 0:
+        wp.atomic_add(cnt, m, 1)
+
+
+@wp.kernel
+def _island_clear_kernel(phi: wp.array3d(dtype=wp.float32), lab: wp.array3d(dtype=wp.int32),
+                         cnt: wp.array(dtype=wp.int32), min_cells: int, out: wp.array(dtype=wp.int32)):
+    # Cells of components under min_cells become air; out = (cells, components) removed.
+    i, j, k = wp.tid()
+    m = lab[i, j, k]
+    if m >= 0 and cnt[m] < min_cells:
+        phi[i, j, k] = 0.5
+        wp.atomic_add(out, 0, 1)
+        if m == (i * lab.shape[1] + j) * lab.shape[2] + k:
+            wp.atomic_add(out, 1, 1)
+
+
+# ---- enclosed air fill (CODE-LIQ-035, not in Blender) -----------------------------------------
+
+@wp.kernel
+def _void_init_kernel(phi: wp.array3d(dtype=wp.float32), obs: wp.array3d(dtype=wp.float32),
+                      sf: wp.vec3, off: wp.vec3, lab: wp.array3d(dtype=wp.int32), wall: int, bw: int):
+    # Air voxels of the mesh level set (phi >= 0) start with their own linear index; the `wall`
+    # outer layers (air in the written file) start at 0, the index of voxel (0,0,0), so the air
+    # open to the domain ends up labelled 0. Voxels inside an obstacle (obs, sampled as
+    # clip_to_obstacle, < 0; the domain's `bw` outer voxels excepted) and liquid voxels are
+    # -1: air reaching the outside only through the glass does not count as open.
+    i, j, k = wp.tid()
+    nx = lab.shape[0]
+    ny = lab.shape[1]
+    nz = lab.shape[2]
+    v = int(-1)
+    if i < wall or j < wall or k < wall or i >= nx - wall or j >= ny - wall or k >= nz - wall:
+        v = 0
+    elif phi[i, j, k] >= 0.0:
+        inner = i >= bw and j >= bw and k >= bw and i < nx - bw and j < ny - bw and k < nz - bw
+        if not inner or sample(obs, wp.cw_mul(wp.vec3(float(i), float(j), float(k)), sf) + off) >= 0.0:
+            v = (i * ny + j) * nz + k
+    lab[i, j, k] = v
+
+
+@wp.kernel
+def _void_count_kernel(lab: wp.array3d(dtype=wp.int32), cnt: wp.array3d(dtype=wp.float32)):
+    # Voxels per component, at the component's root voxel (cnt has lab's shape).
+    i, j, k = wp.tid()
+    m = lab[i, j, k]
+    if m > 0:
+        nz = lab.shape[2]
+        ny = lab.shape[1]
+        wp.atomic_add(cnt, m / (ny * nz), (m / nz) % ny, m % nz, 1.0)
+
+
+@wp.kernel
+def _void_far_kernel(lab: wp.array3d(dtype=wp.int32), cnt: wp.array3d(dtype=wp.float32),
+                     obs: wp.array3d(dtype=wp.float32), sf: wp.vec3, off: wp.vec3, far: float):
+    # A component with a voxel at least `far` cells from every obstacle is marked by a negative
+    # count (all writers store the same value). The rest are slivers between liquid and glass.
+    i, j, k = wp.tid()
+    m = lab[i, j, k]
+    if m <= 0:
+        return
+    if sample(obs, wp.cw_mul(wp.vec3(float(i), float(j), float(k)), sf) + off) >= far:
+        nz = lab.shape[2]
+        ny = lab.shape[1]
+        a = m / (ny * nz)
+        b = (m / nz) % ny
+        c = m % nz
+        cnt[a, b, c] = -wp.abs(cnt[a, b, c])
+
+
+@wp.kernel
+def _void_fill_kernel(phi: wp.array3d(dtype=wp.float32), lab: wp.array3d(dtype=wp.int32),
+                      cnt: wp.array3d(dtype=wp.float32), max_vox: float, value: float,
+                      out: wp.array(dtype=wp.int32)):
+    # Enclosed components (label > 0) marked by _void_far_kernel, up to max_vox voxels, become
+    # liquid; out = (voxels, components).
+    i, j, k = wp.tid()
+    m = lab[i, j, k]
+    if m <= 0:
+        return
+    nz = lab.shape[2]
+    ny = lab.shape[1]
+    c = cnt[m / (ny * nz), (m / nz) % ny, m % nz]
+    if c < 0.0 and -c <= max_vox:
+        phi[i, j, k] = value
+        wp.atomic_add(out, 0, 1)
+        if m == (i * ny + j) * nz + k:
+            wp.atomic_add(out, 1, 1)
+
+
+@wp.kernel
+def _island_kill_kernel(pos: wp.array(dtype=wp.vec3), flag: wp.array(dtype=wp.int32),
+                        lab: wp.array3d(dtype=wp.int32), cnt: wp.array(dtype=wp.int32), min_cells: int):
+    # A particle goes with the component of its cell; one in an air cell goes with the
+    # components around it (3x3x3) unless one of them is kept. Particles with no liquid near stay.
+    t = wp.tid()
+    if (flag[t] & PDELETE) != 0:
+        return
+    c = cell_of(pos[t], wp.vec3i(lab.shape[0], lab.shape[1], lab.shape[2]))
+    if c[0] < 0:
+        return
+    m = lab[c[0], c[1], c[2]]
+    if m >= 0:
+        if cnt[m] < min_cells:
+            flag[t] = flag[t] | PDELETE
+        return
+    small = int(0)
+    for a in range(-1, 2):
+        for b in range(-1, 2):
+            for d in range(-1, 2):
+                n = _isl_lab(lab, c[0] + a, c[1] + b, c[2] + d)
+                if n >= 0:
+                    if cnt[n] >= min_cells:
+                        return
+                    small = 1
+    if small != 0:
+        flag[t] = flag[t] | PDELETE
+
+
 def _mt_floats(n, chunk=1 << 20):
     """RandomStream(PARTICLE_SEED).getReal() x n (float build: (float)(randInt / (2^32 - 1))).
     Converted in chunks: the uint64 and float64 intermediates would otherwise take 16 B per float."""
@@ -2181,9 +2435,10 @@ class LiquidMixin:
     def update_flags_from_levelset(self, flags, phi):
         wp.launch(_flags_from_ls_kernel, dim=flags.shape, inputs=[flags, phi], device=self.device)
 
-    def levelset_volume(self, phi, flags, border=1, scale=1):
+    def levelset_volume(self, phi, flags, border=1, scale=1, phi_obs=None):
         out = self._result(wp.int64)
-        wp.launch(_ls_volume_kernel, dim=phi.shape, inputs=[phi, flags, out, int(border) * int(scale), int(scale)],
+        wp.launch(_ls_volume_kernel, dim=phi.shape, inputs=[phi, flags, out, int(border) * int(scale), int(scale),
+                          self._dummy_f if phi_obs is None else phi_obs, int(phi_obs is not None)],
                   device=self.device)
         return float(out.numpy()[0]) / FIXED_ONE
 
@@ -2275,8 +2530,23 @@ class LiquidMixin:
                           float(np.float32(narrow_band)), float(np.float32(thresh))],
                   device=self.device)
 
+    def particle_density(self, index, flags, phi, phi_obs, phi_adv, phi_in, dens, div, narrow_band, full, rate,
+                         start_at, min_volume=6.0, deep=0.5, near_source=0.0):
+        """CODE-LIQ-038, see _particle_density_kernel. Returns the missing liquid, in cells: what phi
+        shows but the particles do not fill."""
+        cnt = self._scratch_int(tuple(phi.shape))
+        out = self._result(wp.int64)
+        wp.launch(_cell_count_kernel, dim=phi.shape, inputs=[index.start, index.total, cnt], device=self.device)
+        wp.launch(_particle_density_kernel, dim=phi.shape,
+                  inputs=[cnt, flags, phi, phi_obs, phi_adv,
+                          narrow_band - deep if narrow_band > 0.0 else 1.0e9, phi_in, float(near_source),
+                          float(narrow_band), float(full), float(min_volume),
+                          float(rate), float(start_at), out, dens, div], device=self.device)
+        return float(out.numpy()[0]) / FIXED_ONE
+
     def adjust_number(self, parts, vel, flags, min_particles, max_particles, phi,
-                      radius_factor=1.0, narrow_band=-1.0, exclude=None, surface_max=0, colour_grid=None):
+                      radius_factor=1.0, narrow_band=-1.0, exclude=None, surface_max=0, colour_grid=None,
+                      density=None, density_min=0.0, density_max=1.0e9, min_crowded=0):
         dev = self.device
         shape = tuple(phi.shape)
         surface_ls = float(np.float32(-math.sqrt(3.0) * (radius_factor + 0.01)))
@@ -2300,7 +2570,9 @@ class LiquidMixin:
         start = self._scratch_int(shape, "int_c").reshape(shape[::-1])
         wp.launch(_adjust_need_kernel, dim=shape,
                   inputs=[cnt, flags, phi, exclude if exclude is not None else phi,
-                          int(exclude is not None), int(min_particles), surface_ls, band, need],
+                          int(exclude is not None), int(min_particles), surface_ls, band,
+                          density if density is not None else phi, int(density is not None),
+                          float(density_min), float(density_max), int(min_crowded), need],
                   device=dev)
         total = self._scan_totals((need.reshape(-1), start.reshape(-1)))[0]
         n_alive = self._compact(parts, total)
@@ -2590,6 +2862,64 @@ class LiquidMixin:
                   inputs=[flags, phi_obs, phi_obs if phi_in is None else phi_in,
                           phi_obs if phi_out is None else phi_out, int(phi_in is not None),
                           int(phi_out is not None), int(boundary_width)], device=self.device)
+
+    def remove_small_islands(self, phi, flags, parts, min_cells):
+        """CODE-LIQ-036: delete the liquid components (phi < 0, 6-connected, obstacle cells excluded)
+        smaller than `min_cells` simulation cells: their particles are deleted and their cells set to
+        air (phi 0.5). Returns (cells, components) removed."""
+        dev = self.device
+        sh = tuple(phi.shape)
+        lab = self._scratch_int(sh, "island_lab")
+        cnt = self._scratch_int((sh[0] * sh[1] * sh[2],), "island_cnt")
+        wp.launch(_island_init_kernel, dim=sh, inputs=[phi, flags, lab], device=dev)
+        changed = self._result(wp.int32)
+        while True:
+            changed.zero_()
+            for _ in range(8):
+                wp.launch(_island_prop_kernel, dim=sh, inputs=[lab, changed], device=dev)
+            if not int(changed.numpy()[0]):
+                break
+        cnt.zero_()
+        wp.launch(_island_count_kernel, dim=sh, inputs=[lab, cnt], device=dev)
+        out = self._result(wp.int32, 2)
+        wp.launch(_island_clear_kernel, dim=sh, inputs=[phi, lab, cnt, int(min_cells), out], device=dev)
+        cells, comps = (int(v) for v in out.numpy())
+        if cells and parts.n:
+            wp.launch(_island_kill_kernel, dim=parts.n, inputs=[parts.pos, parts.flag, lab, cnt, int(min_cells)],
+                      device=dev)
+            self._compact(parts)
+        return cells, comps
+
+    def fill_enclosed_air(self, phi, phi_obs, wall, border, max_vox, scratch, far=1.5, value=-0.5):
+        """CODE-LIQ-035: on the mesh level set `phi` (finer than `phi_obs`, sampled as
+        clip_to_obstacle), set to `value` (liquid) the air pockets (phi >= 0, 6-connected) that do
+        not reach the `wall` outer layers, have at most `max_vox` voxels and reach at least `far`
+        cells (phi_obs units) from every obstacle: thin slivers between liquid and glass stay.
+        Voxels inside an obstacle (phi_obs < 0) block the air and are never filled, except in the
+        domain's `border` outer voxels. `scratch`: a float grid of phi's shape, overwritten.
+        Returns (voxels, components) filled."""
+        dev = self.device
+        sh = tuple(phi.shape)
+        sf = self._size_factor(phi_obs.shape, sh)
+        sf, off = wp.vec3(*sf), wp.vec3(*(sf * np.float32(0.5)))
+        lab = self._scratch_int(sh, "void_lab")
+        wp.launch(_void_init_kernel, dim=sh, inputs=[phi, phi_obs, sf, off, lab, int(wall), int(border)],
+                  device=dev)
+        changed = self._result(wp.int32)
+        while True:
+            changed.zero_()
+            for _ in range(8):
+                wp.launch(_island_prop_kernel, dim=sh, inputs=[lab, changed], device=dev)
+            if not int(changed.numpy()[0]):
+                break
+        scratch.zero_()
+        wp.launch(_void_count_kernel, dim=sh, inputs=[lab, scratch], device=dev)
+        wp.launch(_void_far_kernel, dim=sh, inputs=[lab, scratch, phi_obs, sf, off, float(far)], device=dev)
+        out = self._result(wp.int32, 2)
+        wp.launch(_void_fill_kernel, dim=sh, inputs=[phi, lab, scratch, float(max_vox), float(value), out],
+                  device=dev)
+        vox, comps = (int(v) for v in out.numpy())
+        return vox, comps
 
     def reset_outflow_particles(self, flags, phi, parts):
         if parts.n:
